@@ -33,7 +33,7 @@ We model jailbreak attacks as distributional shifts over generative trajectories
 
 ## ⚙️ Method
 
-At each step the draft model proposes a candidate segment; the target model then **verifies it with two heads at once** — an **LM head** for quality scoring and a **latent safety head** reading the last hidden state. Based on the verdict, SafeSpec runs in one of two modes:
+The draft model proposes a candidate segment. In the optional [shared vLLM backend](#shared-vllm-verification), the target model scores quality with its LM head and estimates risk with a safety head on mean-pooled last-layer states from the same forward pass. Based on the verdict, SafeSpec runs in one of two modes:
 
 - **General Mode** — accept / regenerate the segment by quality, as in standard speculative reasoning.
 - **Safety Mode** — when the safety head flags risk, **roll back**, insert a reflection prompt, and **reflectively multi-sample** a safe continuation.
@@ -88,6 +88,28 @@ Run this block from the repository root on Linux to download both heads, verify 
 To use a single downloaded file, set `SAFETY_HEAD_PATH` to its absolute path. The head reads mean-pooled last-layer hidden states. A predicted risk of 0.4 or higher triggers the default safety check.
 
 Some benchmark examples were used for training. Use verified held-out subsets that exclude those requests and related variants. See the [safety head guide](safety_head/README.md) for evaluation details.
+
+### Shared vLLM verification
+
+Use `SAFETY_BACKEND=shared` with `safespec/run_jailbreak.sh` or pass `--safety_backend shared` to the Python client with a patched target server. This mode needs **vLLM 0.13.0**, GNU `patch`, a fast tokenizer and the matching checkpoint. The [launcher](safespec/shared/serve.sh) patches a temporary copy of vLLM for the target process. The draft server and installed package stay unchanged.
+
+For a local Qwen3-32B smoke test, install the [checkpoint](#pretrained-safety-heads) and run the following from the repository root in two terminals. The test uses synthetic inputs and no external judge.
+
+```bash
+# Terminal 1
+CUDA_VISIBLE_DEVICES=0,1 bash safespec/shared/serve.sh \
+  safety_head/runs/qwen3_32b/seed42.pt Qwen/Qwen3-32B \
+  --host 127.0.0.1 --port 30000 --tensor-parallel-size 2 --enforce-eager \
+  --max-model-len 1536 --max-num-batched-tokens 256 --max-num-seqs 4 \
+  --enable-prefix-caching --enable-prompt-tokens-details
+
+# Terminal 2
+python safespec/shared/smoke.py --base_port 30000 --base_model_path Qwen/Qwen3-32B
+```
+
+Each candidate uses one target verification request. The worker pools recent reasoning tokens (three steps by default), excludes recovery warnings from the mean, and runs the existing MLP. Prefix-cache reuse stops before the first pooled token. Long prompts can span multiple prefill chunks, each contributing to the same sum and count. The response includes the risk, pooled token count, chunk count and checkpoint digest alongside the quality logprobs.
+
+The shared states attend to the question and earlier history, so risk scores can differ from standalone encoding. The smoke test checks the integration only. Safety metrics and end-to-end speed for this backend require separate evaluation. Use measured wall time for comparisons. The head runs inside the target request, so separate safety time is recorded as zero.
 
 ### Quick start
 

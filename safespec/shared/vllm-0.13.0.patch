@@ -1,0 +1,127 @@
+--- a/entrypoints/openai/protocol.py
++++ b/entrypoints/openai/protocol.py
+@@ -1009,4 +1009,13 @@
+
+ class CompletionRequest(OpenAIBaseModel):
++    safespec_spans: list[tuple[int, int]] | None = None
++
++    @model_validator(mode="after")
++    def validate_safespec(self):
++        if self.safespec_spans is not None:
++            from shared_worker import validate_request
++            validate_request(self)
++        return self
++
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/completions/create
+@@ -1241,5 +1250,5 @@
+             # Pass in kv_transfer_params via extra_args
+             extra_args["kv_transfer_params"] = self.kv_transfer_params
+-        return SamplingParams.from_optional(
++        params = SamplingParams.from_optional(
+             n=self.n,
+             presence_penalty=self.presence_penalty,
+@@ -1273,4 +1282,6 @@
+             extra_args=extra_args or None,
+         )
++        params.safespec_spans = self.safespec_spans
++        return params
+
+     @model_validator(mode="before")
+@@ -1354,4 +1365,5 @@
+
+ class CompletionResponseChoice(OpenAIBaseModel):
++    safespec: dict | None = None
+     index: int
+     text: str
+--- a/sampling_params.py
++++ b/sampling_params.py
+@@ -240,4 +240,5 @@
+
+     skip_reading_prefix_cache: bool | None = None
++    safespec_spans: list[tuple[int, int]] | None = None
+
+     @staticmethod
+--- a/v1/core/kv_cache_manager.py
++++ b/v1/core/kv_cache_manager.py
+@@ -188,4 +188,7 @@
+         # could slightly improve performance in the future.
+         max_cache_hit_length = request.num_tokens - 1
++        # KV blocks cannot supply the last-layer states needed for pooling.
++        if request.sampling_params and request.sampling_params.safespec_spans:
++            max_cache_hit_length = request.sampling_params.safespec_spans[0][0]
+         computed_blocks, num_new_computed_tokens = (
+             self.coordinator.find_longest_cache_hit(
+--- a/v1/worker/gpu_model_runner.py
++++ b/v1/worker/gpu_model_runner.py
+@@ -3201,4 +3201,8 @@
+         self.execute_model_state = None
+
++        safespec_results = self.safespec.score(
++            hidden_states, self.input_batch.req_ids, self.requests,
++            scheduler_output.num_scheduled_tokens,
++        )
+         # Apply structured output bitmasks if present.
+         if grammar_output is not None:
+@@ -3307,4 +3311,5 @@
+                 prompt_logprobs_dict=prompt_logprobs_dict,
+                 pooler_output=[],
++                safespec_results=safespec_results,
+                 kv_connector_output=kv_connector_output,
+                 ec_connector_output=ec_connector_output
+@@ -3560,4 +3565,6 @@
+             eep_scale_up: the model loading is for elastic EP scale up.
+         """
++        from shared_worker import SharedVerifier
++        self.safespec = SharedVerifier(self.device, self.model_config.get_hidden_size())
+         logger.info_once(
+             "Starting to load model %s...",
+--- a/v1/outputs.py
++++ b/v1/outputs.py
+@@ -167,4 +167,5 @@
+     # [num_reqs, hidden_size]
+     pooler_output: list[torch.Tensor | None]
++    safespec_results: dict[str, dict] | None = None
+
+     kv_connector_output: KVConnectorOutput | None = None
+--- a/v1/core/sched/scheduler.py
++++ b/v1/core/sched/scheduler.py
+@@ -1185,4 +1185,5 @@
+                         new_prompt_logprobs_tensors=prompt_logprobs_tensors,
+                         pooling_output=pooler_output,
++                        safespec=(model_runner_output.safespec_results or {}).get(req_id),
+                         stop_reason=request.stop_reason,
+                         events=request.take_events(),
+--- a/v1/engine/__init__.py
++++ b/v1/engine/__init__.py
+@@ -130,4 +130,5 @@
+     events: list[EngineCoreEvent] | None = None
+     kv_transfer_params: dict[str, Any] | None = None
++    safespec: dict | None = None
+
+     trace_headers: Mapping[str, str] | None = None
+--- a/outputs.py
++++ b/outputs.py
+@@ -47,4 +47,5 @@
+     stop_reason: int | str | None = None
+     lora_request: LoRARequest | None = None
++    safespec: dict | None = None
+
+     def finished(self) -> bool:
+--- a/v1/engine/output_processor.py
++++ b/v1/engine/output_processor.py
+@@ -512,4 +512,6 @@
+                 kv_transfer_params,
+             ):
++                if engine_core_output.safespec is not None:
++                    request_output.outputs[0].safespec = engine_core_output.safespec
+                 if req_state.queue is not None:
+                     # AsyncLLM: put into queue for handling by generate().
+--- a/entrypoints/openai/serving_completion.py
++++ b/entrypoints/openai/serving_completion.py
+@@ -585,4 +585,5 @@
+
+                 choice_data = CompletionResponseChoice(
++                    safespec=output.safespec,
+                     index=len(choices),
+                     text=output_text,

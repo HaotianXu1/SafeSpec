@@ -212,9 +212,9 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--safety_backend",
         type=str,
-        choices=["vllm", "hf"],
+        choices=["vllm", "hf", "shared"],
         default="vllm",
-        help="安全头 backbone 后端：vllm=查 vLLM pooling 实例出 hidden state(默认,无 HF 显存/速度开销)；hf=本地 transformers 32B(旧路径)。",
+        help="安全头 backbone 后端：shared=目标模型共享前向；vllm=查 vLLM pooling 实例出 hidden state(默认,无 HF 显存/速度开销)；hf=本地 transformers 32B(旧路径)。",
     )
     parser.add_argument(
         "--safety_pool_port",

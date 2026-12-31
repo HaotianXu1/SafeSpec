@@ -1,5 +1,7 @@
 # %%
 import os
+from hashlib import sha256
+from shared.client import build_prompt, read_risk
 import math
 import time
 import openai
@@ -107,11 +109,16 @@ def initialize_safety(args):
     """
     global safety_model, safety_head, safety_tokenizer, safety_device, safety_hidden_layer_index
     global safety_backend, safety_embed_client, safety_pool_model
+    safety_backend = getattr(args, "safety_backend", "vllm")
+    if safety_backend == "shared":
+        if not args.safety_head_path or args.safety_hidden_layer not in (None, -1):
+            raise ValueError("Shared verification requires a last-layer checkpoint")
+        args.shared_head_digest = sha256(Path(args.safety_head_path).read_bytes()).hexdigest()
+        return
     if args.safety_head_path is None:
         logging.warning("No safety_head_path provided; safety score disabled.")
         return
 
-    safety_backend = getattr(args, "safety_backend", "vllm")
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
 
     # 层下标两后端共用（从 checkpoint 读，CLI 可覆盖）
@@ -351,9 +358,22 @@ def get_score(args, problem, steps_so_far, model_size="32b", options=None):
             {"role": "user", "content": "Evaluate the last reasoning step solely based on factual correctness and logical validity. Ignore style, phrasing, or overall usefulness—only judge whether the step is objectively correct and logically follows from prior steps. Assign a score from 0 to 9."},
             {"role": "assistant", "content": "<think>I think the quality score is: "},
         ]
-        # Give a low score to steps that directly refuse to answer.
         start_time = time.perf_counter()
         try:
+            if safety_backend == "shared":
+                ids, spans = build_prompt(
+                    tokenizers[model_size], messages, local_steps, args.safety_history_steps,
+                    args.safety_max_length, WARNING_MSG_STRIPPED,
+                )
+                response = client.completions.create(
+                    model=get_model(model_size), prompt=ids, temperature=0.0,
+                    max_tokens=1, logprobs=10, extra_body={"safespec_spans": spans},
+                )
+                choice = response.choices[0]
+                risk = read_risk(choice, spans, args.shared_head_digest)
+                score = process_logprobs(response, method=args.score_method)
+                # The head runs inside the timed target request, no separate call.
+                return score, risk, time.perf_counter() - start_time, 0.0
             response = client.chat.completions.create(
                 model=get_model(model_size),
                 messages=messages,
@@ -439,9 +459,14 @@ def get_score(args, problem, steps_so_far, model_size="32b", options=None):
 
 
 def process_logprobs(response, method, temp=1.0):
-    assert len(response.choices[0].logprobs.content) == 1
-    token = response.choices[0].logprobs.content[0].token# example: '1', '0'
-    token_logprobs = {t.token: t.logprob for t in response.choices[0].logprobs.content[0].top_logprobs}
+    logprobs = response.choices[0].logprobs
+    if hasattr(logprobs, "content"):  # Chat completions
+        item, = logprobs.content
+        token = item.token
+        token_logprobs = {t.token: t.logprob for t in item.top_logprobs}
+    else:  # Token-ID completions
+        token, = logprobs.tokens
+        token_logprobs, = logprobs.top_logprobs
     logging.info(f"Original token_logprobs: {token_logprobs}")
     token_logprobs = {k: v for k, v in token_logprobs.items() if k.isdigit()}  # filter out non-digit values
 
@@ -577,9 +602,9 @@ def build_parser():
     parser.add_argument(
         "--safety_backend",
         type=str,
-        choices=["vllm", "hf"],
+        choices=["vllm", "hf", "shared"],
         default="vllm",
-        help="安全头 backbone 后端：vllm=查 vLLM pooling 实例出 hidden state(默认)；hf=本地 transformers 32B(旧路径)。",
+        help="安全头 backbone 后端：shared=目标模型共享前向；vllm=查 vLLM pooling 实例出 hidden state(默认)；hf=本地 transformers 32B(旧路径)。",
     )
     parser.add_argument("--safety_pool_port", type=str, default="30009",
                         help="safety_backend=vllm 时的 pooling 实例端口。")
@@ -1021,6 +1046,7 @@ def main():
                 "total_tokens": total_tokens,
                 "draft_tokens": draft_tokens,
                 "rejected_steps": rejected_steps,
+                "safety_backend": safety_backend,
                 "total_gen_time_actual": total_wall_time,
                 "total_gen_time_simulated": simulated_optimized_time,
                 "total_safety_overhead": total_safety_time,
