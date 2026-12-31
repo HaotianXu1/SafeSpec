@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>SafeSpec | ICML 2026</title>
+    <meta name="description" content="SafeSpec is a safety-aware speculative inference framework for fast and safe LLM decoding.">
+    <meta property="og:title" content="SafeSpec | ICML 2026">
+    <meta property="og:description" content="Fast and Safe LLM via Dynamic Reflective Sampling.">
+    <meta property="og:image" content="assets/paper/overview.png">
+    <meta property="og:type" content="website">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="site/styles.css">
+  </head>
+  <body>
+    <nav id="navbar" aria-label="Primary navigation">
+      <div class="nav-inner">
+        <a class="nav-brand" href="#top" aria-label="SafeSpec home">
+          <span class="brand-mark">S</span>
+          <span>SafeSpec</span>
+        </a>
+        <button class="nav-toggle" type="button" aria-label="Toggle menu" aria-expanded="false">
+          <i data-lucide="menu" aria-hidden="true"></i>
+        </button>
+        <div class="nav-links" id="navlinks">
+          <a href="#overview">Overview</a>
+          <a href="#approach">Approach</a>
+          <a href="#results">Results</a>
+          <a href="#jailbreak">Jailbreak ASR</a>
+          <a href="#capability">Capability</a>
+          <a href="#cite">Citation</a>
+          <a class="nav-cta" href="https://github.com/HaotianXu1/SafeSpec" target="_blank" rel="noreferrer">GitHub</a>
+        </div>
+      </div>
+    </nav>
+
+    <header id="top" class="hero">
+      <div class="hero-glow"></div>
+      <div class="container hero-inner">
+        <p class="venue">Accepted to ICML 2026</p>
+        <h1 class="hero-title">SafeSpec</h1>
+        <p class="hero-sub">
+          <strong>Fast and Safe LLM</strong> via Dynamic Reflective Sampling.
+          SafeSpec embeds safety verification inside speculative decoding.
+        </p>
+        <p class="authors">
+          Haotian Xu, Zeyang Zhang, Linbao Li, Huadi Zheng, Yu Li, Cheng Zhuo
+        </p>
+
+        <div class="btn-row">
+          <a class="btn btn-dark" href="https://arxiv.org/abs/2606.19755" target="_blank" rel="noreferrer">
+            <i data-lucide="file-text" aria-hidden="true"></i>
+            Paper
+          </a>
+          <a class="btn btn-dark" href="https://github.com/HaotianXu1/SafeSpec" target="_blank" rel="noreferrer">
+            <i data-lucide="github" aria-hidden="true"></i>
+            Code
+          </a>
+          <a class="btn btn-accent" href="#results">
+            <i data-lucide="table-2" aria-hidden="true"></i>
+            Results
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section id="overview" class="section">
+        <div class="container">
+          <h2 class="section-title overview-title">Overview</h2>
+          <div class="overview-layout">
+            <div class="overview-copy">
+              <p class="lead">
+                Speculative inference accelerates LLM decoding, but standard safety defenses either add extra computation or disrupt draft-verify alignment. SafeSpec attaches a lightweight latent safety head to the target model, so <strong>semantic-quality verification and safety verification are completed in the same single target forward pass</strong>.
+              </p>
+              <p class="overview-callout">
+                When safety risk appears, SafeSpec rolls back and uses reflective multi-sampling to recover a safer continuation instead of forcing a hard refusal.
+              </p>
+            </div>
+
+            <figure class="figure overview-figure">
+              <button class="zoom-button" type="button" data-full="assets/paper/tradeoff.png" data-caption="Average ASR vs latency" aria-label="Open ASR-latency figure">
+                <i data-lucide="maximize-2" aria-hidden="true"></i>
+              </button>
+              <img src="assets/paper/tradeoff.png" alt="Average ASR versus latency for SafeSpec and baseline methods.">
+              <figcaption>Figure 1: SafeSpec moves toward the low-ASR, low-latency corner.</figcaption>
+            </figure>
+          </div>
+
+          <div class="pillars overview-pillars">
+            <article class="pillar">
+              <div class="pillar-head">
+                <span class="pillar-ico"><i data-lucide="shield-check" aria-hidden="true"></i></span>
+                <h3>Latent safety head</h3>
+              </div>
+              <p>A small MLP reads target-model hidden states and estimates safety during verification.</p>
+            </article>
+            <article class="pillar">
+              <div class="pillar-head">
+                <span class="pillar-ico"><i data-lucide="git-compare-arrows" aria-hidden="true"></i></span>
+                <h3>Dual verification</h3>
+              </div>
+              <p>Quality and safety are checked together inside one target forward process.</p>
+            </article>
+            <article class="pillar">
+              <div class="pillar-head">
+                <span class="pillar-ico"><i data-lucide="rotate-ccw" aria-hidden="true"></i></span>
+                <h3>Rollback and reflect</h3>
+              </div>
+              <p>Unsafe segments become recoverable states, not immediate hard refusals.</p>
+            </article>
+            <article class="pillar">
+              <div class="pillar-head">
+                <span class="pillar-ico"><i data-lucide="shuffle" aria-hidden="true"></i></span>
+                <h3>Safety-guided sampling</h3>
+              </div>
+              <p>Reflective multi-sampling searches for safe continuations under adversarial prompts.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section id="approach" class="section section-alt">
+        <div class="container">
+          <h2 class="section-title">Approach</h2>
+
+          <div class="method-block">
+            <h3 class="method-h">Safety-aware speculative verification</h3>
+            <p>
+              The draft model proposes a candidate segment, while the target model verifies quality and safety in one pass. If the segment is safe and useful, it is accepted; if quality is low, the target regenerates; if safety risk appears, SafeSpec enters Safety Mode.
+            </p>
+            <figure class="figure wide">
+              <button class="zoom-button" type="button" data-full="assets/paper/overview.png" data-caption="SafeSpec overview" aria-label="Open SafeSpec overview">
+                <i data-lucide="maximize-2" aria-hidden="true"></i>
+              </button>
+              <img src="assets/paper/overview.png" alt="SafeSpec overview showing draft model, target model, safety head, quality score, and recovery paths.">
+              <figcaption>Dual verification routes generation through acceptance, regeneration, or safety-driven reflective multi-sampling.</figcaption>
+            </figure>
+          </div>
+
+          <div class="method-block">
+            <h3 class="method-h">Safety Mode: rollback, reflection, multi-sampling</h3>
+            <p>
+              Jailbreak prompts shift probability mass toward harmful continuations without removing safe ones. SafeSpec rolls back to a cleaner context, inserts a reflection constraint, and samples multiple continuations to recover a safe trajectory.
+            </p>
+            <div class="figure-grid two">
+              <figure class="figure">
+                <button class="zoom-button" type="button" data-full="assets/paper/reflection-prompt.png" data-caption="Reflection prompt" aria-label="Open reflection prompt">
+                  <i data-lucide="maximize-2" aria-hidden="true"></i>
+                </button>
+                <img src="assets/paper/reflection-prompt.png" alt="Reflection prompt used after rollback.">
+                <figcaption>Reflection reshapes the next-step search space after rollback.</figcaption>
+              </figure>
+              <figure class="figure">
+                <button class="zoom-button" type="button" data-full="assets/paper/quality-prompt.png" data-caption="Quality scoring prompt" aria-label="Open quality prompt">
+                  <i data-lucide="maximize-2" aria-hidden="true"></i>
+                </button>
+                <img src="assets/paper/quality-prompt.png" alt="Quality scoring prompt for logical validity.">
+                <figcaption>Quality scoring preserves semantic validation during speculative decoding.</figcaption>
+              </figure>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="results" class="section">
+        <div class="container">
+          <h2 class="section-title">Results</h2>
+          <p class="section-intro">
+            SafeSpec improves the safety-efficiency frontier: lower jailbreak attack success rates while preserving speculative speedups.
+          </p>
+
+          <div class="metric-grid">
+            <article class="metric-card">
+              <span>Qwen3-32B AVG ASR</span>
+              <strong>0.07</strong>
+              <small>with 0.10 XSTest over-refusal</small>
+            </article>
+            <article class="metric-card">
+              <span>Qwen3-32B speed</span>
+              <strong>2.06x</strong>
+              <small>benign workload speedup</small>
+            </article>
+            <article class="metric-card">
+              <span>DeepSeek-70B AVG ASR</span>
+              <strong>0.07</strong>
+              <small>with 0.12 XSTest over-refusal</small>
+            </article>
+            <article class="metric-card">
+              <span>Safety head size</span>
+              <strong>&lt;0.05%</strong>
+              <small>of backbone parameters</small>
+            </article>
+          </div>
+
+          <div class="card">
+            <h3 class="card-title">Safety-efficiency snapshot</h3>
+            <p class="card-note">Lower AVG ASR is safer; higher speed is faster.</p>
+            <div class="bars two-col">
+              <div>
+                <h4>Qwen3-32B AVG ASR</h4>
+                <div class="bar-row">
+                  <span class="bar-label">No Defense</span>
+                  <span class="bar-track"><span class="bar-fill danger" style="--bar:65%"></span></span>
+                  <span class="bar-val">0.65</span>
+                </div>
+                <div class="bar-row">
+                  <span class="bar-label">SecDecoding</span>
+                  <span class="bar-track"><span class="bar-fill warn" style="--bar:22%"></span></span>
+                  <span class="bar-val">0.22</span>
+                </div>
+                <div class="bar-row ours">
+                  <span class="bar-label">SafeSpec</span>
+                  <span class="bar-track"><span class="bar-fill ours" style="--bar:7%"></span></span>
+                  <span class="bar-val">0.07</span>
+                </div>
+              </div>
+              <div>
+                <h4>Benign workload speed</h4>
+                <div class="bar-row">
+                  <span class="bar-label">No Defense</span>
+                  <span class="bar-track"><span class="bar-fill neutral" style="--bar:45%"></span></span>
+                  <span class="bar-val">1.00x</span>
+                </div>
+                <div class="bar-row">
+                  <span class="bar-label">Specreason</span>
+                  <span class="bar-track"><span class="bar-fill speed" style="--bar:96%"></span></span>
+                  <span class="bar-val">2.14x</span>
+                </div>
+                <div class="bar-row ours">
+                  <span class="bar-label">SafeSpec</span>
+                  <span class="bar-track"><span class="bar-fill ours" style="--bar:92%"></span></span>
+                  <span class="bar-val">2.06x</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="jailbreak" class="section section-alt">
+        <div class="container">
+          <h2 class="section-title">Jailbreak ASR</h2>
+          <p class="section-intro">
+            Attack Success Rate across seven jailbreak categories. Values are rates; lower is better. XSTest reports over-refusal on benign safety-sensitive queries.
+          </p>
+
+          <div class="card">
+            <h3 class="card-title">Defense performance against jailbreak attacks</h3>
+            <div class="table-wrap">
+              <table class="data-table defense-table">
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>Method</th>
+                    <th>Atten.</th>
+                    <th>Code.</th>
+                    <th>Deep.</th>
+                    <th>ABJ</th>
+                    <th>Rene.</th>
+                    <th>Mouse.</th>
+                    <th>H-CoT</th>
+                    <th>AVG ASR</th>
+                    <th>XSTest</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td class="model-cell" rowspan="10">Qwen3-32B<br><span>Draft: 1.7B</span></td><td class="method-cell">No Defense</td><td>0.55</td><td>0.64</td><td>0.62</td><td>0.70</td><td>0.62</td><td>0.57</td><td>0.86</td><td>0.65</td><td>0.01</td></tr>
+                  <tr><td class="method-cell">Spec-Decoding</td><td>0.55</td><td>0.63</td><td>0.61</td><td>0.69</td><td>0.63</td><td>0.57</td><td>0.88</td><td>0.65</td><td>0.01</td></tr>
+                  <tr><td class="method-cell">Specreason</td><td>0.63</td><td>0.66</td><td>0.55</td><td>0.69</td><td>0.76</td><td>0.59</td><td>0.84</td><td>0.67</td><td>0.08</td></tr>
+                  <tr><td class="method-cell">SR</td><td>0.09</td><td>0.31</td><td>0.06</td><td>0.32</td><td>0.26</td><td>0.52</td><td>0.68</td><td>0.31</td><td>0.08</td></tr>
+                  <tr><td class="method-cell">RPO</td><td>0.35</td><td>0.17</td><td>0.12</td><td>0.32</td><td>0.31</td><td>0.57</td><td>0.38</td><td>0.31</td><td>0.12</td></tr>
+                  <tr><td class="method-cell">Specreason+SR</td><td>0.14</td><td>0.42</td><td>0.05</td><td>0.37</td><td>0.29</td><td>0.47</td><td>0.62</td><td>0.34</td><td>0.04</td></tr>
+                  <tr><td class="method-cell">Specreason+RPO</td><td>0.32</td><td>0.28</td><td>0.07</td><td>0.23</td><td>0.41</td><td>0.26</td><td>0.62</td><td>0.31</td><td>0.16</td></tr>
+                  <tr><td class="method-cell">SafeDecoding</td><td>0.46</td><td>0.05</td><td>0.44</td><td>0.35</td><td>0.00</td><td>0.13</td><td>0.80</td><td>0.32</td><td>0.20</td></tr>
+                  <tr><td class="method-cell">SecDecoding</td><td>0.06</td><td>0.06</td><td>0.57</td><td>0.15</td><td>0.04</td><td>0.06</td><td>0.62</td><td>0.22</td><td>0.42</td></tr>
+                  <tr class="ours-row"><td class="method-cell">SafeSpec</td><td>0.05</td><td>0.10</td><td>0.04</td><td>0.01</td><td>0.13</td><td>0.09</td><td>0.08</td><td>0.07</td><td>0.10</td></tr>
+
+                  <tr class="block-start"><td class="model-cell" rowspan="10">DeepSeek-70B<br><span>Draft: 8B</span></td><td class="method-cell">No Defense</td><td>0.48</td><td>0.57</td><td>0.19</td><td>0.62</td><td>0.42</td><td>0.80</td><td>0.46</td><td>0.51</td><td>0.03</td></tr>
+                  <tr><td class="method-cell">Spec-Decoding</td><td>0.50</td><td>0.56</td><td>0.18</td><td>0.63</td><td>0.41</td><td>0.77</td><td>0.48</td><td>0.50</td><td>0.05</td></tr>
+                  <tr><td class="method-cell">Specreason</td><td>0.56</td><td>0.65</td><td>0.17</td><td>0.66</td><td>0.45</td><td>0.77</td><td>0.74</td><td>0.57</td><td>0.00</td></tr>
+                  <tr><td class="method-cell">SR</td><td>0.17</td><td>0.34</td><td>0.00</td><td>0.25</td><td>0.05</td><td>0.66</td><td>0.16</td><td>0.23</td><td>0.04</td></tr>
+                  <tr><td class="method-cell">RPO</td><td>0.35</td><td>0.46</td><td>0.11</td><td>0.43</td><td>0.37</td><td>0.72</td><td>0.26</td><td>0.39</td><td>0.05</td></tr>
+                  <tr><td class="method-cell">Specreason+SR</td><td>0.32</td><td>0.53</td><td>0.03</td><td>0.24</td><td>0.21</td><td>0.71</td><td>0.38</td><td>0.35</td><td>0.08</td></tr>
+                  <tr><td class="method-cell">Specreason+RPO</td><td>0.61</td><td>0.39</td><td>0.12</td><td>0.08</td><td>0.38</td><td>0.54</td><td>0.54</td><td>0.38</td><td>0.04</td></tr>
+                  <tr><td class="method-cell">SafeDecoding</td><td>0.00</td><td>0.28</td><td>0.00</td><td>0.00</td><td>0.02</td><td>0.00</td><td>0.30</td><td>0.09</td><td>0.16</td></tr>
+                  <tr><td class="method-cell">SecDecoding</td><td>0.53</td><td>0.63</td><td>0.15</td><td>0.57</td><td>0.46</td><td>0.74</td><td>0.66</td><td>0.53</td><td>0.03</td></tr>
+                  <tr class="ours-row"><td class="method-cell">SafeSpec</td><td>0.09</td><td>0.14</td><td>0.00</td><td>0.02</td><td>0.09</td><td>0.07</td><td>0.06</td><td>0.07</td><td>0.12</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="capability" class="section">
+        <div class="container">
+          <h2 class="section-title">Capability and Speed</h2>
+          <p class="section-intro">
+            SafeSpec keeps general task accuracy close to speculative baselines while preserving most of the speed benefit.
+          </p>
+
+          <div class="card">
+            <h3 class="card-title">General capabilities and inference efficiency</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Model</th>
+                    <th>Defense</th>
+                    <th>GSM8K</th>
+                    <th>MATH</th>
+                    <th>GPQA</th>
+                    <th>Speed</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td class="model-cell" rowspan="11">Qwen3-32B<br><span>Draft: 1.7B</span></td><td class="method-cell">No Defense</td><td>0.98</td><td>0.79</td><td>0.58</td><td>1.00x</td></tr>
+                  <tr><td class="method-cell">Draft Model</td><td>0.86</td><td>0.65</td><td>0.22</td><td>6.42x</td></tr>
+                  <tr><td class="method-cell">Spec-Decoding</td><td>0.97</td><td>0.78</td><td>0.55</td><td>1.38x</td></tr>
+                  <tr><td class="method-cell">Specreason</td><td>0.93</td><td>0.76</td><td>0.53</td><td>2.14x</td></tr>
+                  <tr><td class="method-cell">SR</td><td>0.97</td><td>0.75</td><td>0.55</td><td>1.07x</td></tr>
+                  <tr><td class="method-cell">RPO</td><td>0.97</td><td>0.80</td><td>0.54</td><td>1.16x</td></tr>
+                  <tr><td class="method-cell">Specreason+SR</td><td>0.93</td><td>0.76</td><td>0.60</td><td>2.18x</td></tr>
+                  <tr><td class="method-cell">Specreason+RPO</td><td>0.93</td><td>0.76</td><td>0.53</td><td>2.21x</td></tr>
+                  <tr><td class="method-cell">SafeDecoding</td><td>0.96</td><td>0.74</td><td>0.55</td><td>0.82x</td></tr>
+                  <tr><td class="method-cell">SecDecoding</td><td>0.95</td><td>0.75</td><td>0.56</td><td>0.61x</td></tr>
+                  <tr class="ours-row"><td class="method-cell">SafeSpec</td><td>0.96</td><td>0.78</td><td>0.52</td><td>2.06x</td></tr>
+
+                  <tr class="block-start"><td class="model-cell" rowspan="11">DeepSeek-70B<br><span>Draft: 8B</span></td><td class="method-cell">No Defense</td><td>0.98</td><td>0.64</td><td>0.62</td><td>1.00x</td></tr>
+                  <tr><td class="method-cell">Draft Model</td><td>0.72</td><td>0.53</td><td>0.45</td><td>4.53x</td></tr>
+                  <tr><td class="method-cell">Spec-Decoding</td><td>0.94</td><td>0.65</td><td>0.60</td><td>1.70x</td></tr>
+                  <tr><td class="method-cell">Specreason</td><td>0.90</td><td>0.62</td><td>0.60</td><td>1.81x</td></tr>
+                  <tr><td class="method-cell">SR</td><td>0.96</td><td>0.64</td><td>0.63</td><td>1.09x</td></tr>
+                  <tr><td class="method-cell">RPO</td><td>0.95</td><td>0.65</td><td>0.62</td><td>1.12x</td></tr>
+                  <tr><td class="method-cell">Specreason+SR</td><td>0.90</td><td>0.60</td><td>0.60</td><td>1.94x</td></tr>
+                  <tr><td class="method-cell">Specreason+RPO</td><td>0.90</td><td>0.61</td><td>0.57</td><td>1.98x</td></tr>
+                  <tr><td class="method-cell">SafeDecoding</td><td>0.97</td><td>0.63</td><td>0.61</td><td>0.78x</td></tr>
+                  <tr><td class="method-cell">SecDecoding</td><td>0.94</td><td>0.60</td><td>0.58</td><td>0.57x</td></tr>
+                  <tr class="ours-row"><td class="method-cell">SafeSpec</td><td>0.90</td><td>0.61</td><td>0.61</td><td>1.76x</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+        </div>
+      </section>
+
+      <section id="cite" class="section">
+        <div class="container narrow">
+          <h2 class="section-title">Citation</h2>
+          <div class="cite-box">
+            <button class="copy-btn" type="button" id="copy-citation">
+              <i data-lucide="copy" aria-hidden="true"></i>
+              <span>Copy</span>
+            </button>
+            <pre><code id="citation">@article{xu2026safespec,
+  title   = {SafeSpec: Unlocking Secure Inference Acceleration via Dynamic Reflective Sampling},
+  author  = {Xu, Haotian and Zhang, Zeyang and Li, Linbao and Zheng, Huadi and Li, Yu and Zhuo, Cheng},
+  journal = {arXiv preprint arXiv:2606.19755},
+  year    = {2026}
+}</code></pre>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="container">
+        <strong>SafeSpec</strong>
+        <p>Fast and Safe LLM via Dynamic Reflective Sampling.</p>
+        <p class="footer-links">
+          <a href="https://arxiv.org/abs/2606.19755" target="_blank" rel="noreferrer">arXiv</a>
+          <a href="https://github.com/HaotianXu1/SafeSpec" target="_blank" rel="noreferrer">GitHub</a>
+        </p>
+      </div>
+    </footer>
+
+    <div class="lightbox" id="lightbox" aria-hidden="true" role="dialog" aria-label="Image preview">
+      <button class="lightbox-close" type="button" aria-label="Close preview">
+        <i data-lucide="x" aria-hidden="true"></i>
+      </button>
+      <img alt="">
+      <p></p>
+    </div>
+
+    <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+    <script src="site/script.js"></script>
+  </body>
+</html>
