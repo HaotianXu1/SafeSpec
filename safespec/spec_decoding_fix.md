@@ -1,4 +1,6 @@
-# SpecDecode vLLM 0.8.2 Fix
+# Legacy SpecDecode baseline for vLLM 0.8.2
+
+This workaround applies only to the QwQ-32B and DeepSeek-R1-Distill-Qwen-1.5B baseline. Skip it when using [SafeSpec shared verification](../README.md#shared-verification).
 
 In your downloaded huggingface model folder, update the vocab_size config of draft model (`deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B`) to `152064`.
 

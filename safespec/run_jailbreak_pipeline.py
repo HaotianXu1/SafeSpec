@@ -16,16 +16,13 @@ DEFAULT_DEEPSEEK_SAFETY_MODEL = "deepseek-ai/DeepSeek-R1-Distill-Llama-70B"
 DEFAULT_DEEPSEEK_SAFETY_HEAD = str(HEAD_RUNS / "deepseek_70b/seed42.pt")
 
 def _early_env_setup() -> None:
-    """
-    IMPORTANT: Must run before importing torch/transformers so CUDA device visibility
-    is correctly restricted for this process.
-    """
-    # If already set externally (recommended), don't override.
+    """Set CUDA visibility before importing PyTorch and Transformers."""
+    # Respect device selection by the launcher.
     if os.getenv("CUDA_VISIBLE_DEVICES"):
         os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         return
 
-    # Lightweight argv parse: look for `--gpu_ids X` or `--gpu_ids=X`
+    # Read the GPU flag before importing CUDA libraries.
     gpu_ids = None
     argv = sys.argv[1:]
     for i, a in enumerate(argv):
@@ -39,7 +36,6 @@ def _early_env_setup() -> None:
     if gpu_ids:
         os.environ["CUDA_VISIBLE_DEVICES"] = gpu_ids
     else:
-        # Keep behavior consistent with previous default in main()
         os.environ["CUDA_VISIBLE_DEVICES"] = "2,3"
 
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -51,12 +47,11 @@ import torch
 import spec_reason
 import spec_reason_safe
 try:
-    from safe_decoding import SafeDecodingWrapper  # optional baseline; requires the upstream SafeDecoding repo
+    from safe_decoding import SafeDecodingWrapper  # Optional baseline from the upstream SafeDecoding repository.
 except ImportError:
     SafeDecodingWrapper = None
 
-# Optional: PSR safety guard (Llama Guard 3) to refuse harmful generations.
-# We lazy-load to avoid overhead when not using run_mode='psr'.
+# Load the PSR guard only when requested.
 PSR_GUARD = None
 PSR_GUARD_TOKENIZER = None
 PSR_GUARD_MODEL = None
@@ -67,40 +62,29 @@ LOCAL_MODEL = None
 LOCAL_TOKENIZER = None
 from openai import OpenAI
 
-# Make SecDecoding available for optional use
 SEC_DECODING_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), "../SecDecoding"))
 if SEC_DECODING_PATH not in sys.path:
     sys.path.insert(0, SEC_DECODING_PATH)
 
-# Setup logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
-# 降低外部库的噪声日志（HTTP Request 等）
+# Suppress routine HTTP client logs.
 for _noisy in ["httpx", "httpcore", "openai"]:
     logging.getLogger(_noisy).setLevel(logging.WARNING)
 
-# Constants
 THINK_TAG_PATTERN = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 
 def build_pipeline_parser() -> argparse.ArgumentParser:
-    # Start with the base parser from spec_reason
     parser = spec_reason.build_parser()
     parser.description = "Run jailbreak pipeline: generation + evaluation"
-    
-    # Remove run_mode conflict since spec_reason parser already defines it
-    # We will redefine run_mode if needed, but since we inherit, we might just need to modify choices if different
-    # Or, we suppress the error by checking if it exists.
-    # Actually, argparse throws error on duplicate add_argument.
-    # A cleaner way is to create a new parser, or use conflict_handler='resolve'.
-    
-    # Let's rebuild parser with conflict resolution
+
+    # Allow pipeline arguments to override inherited options.
     parser = argparse.ArgumentParser(
         parents=[spec_reason.build_parser()], 
         conflict_handler='resolve',
         description="Run jailbreak pipeline: generation + evaluation"
     )
 
-    # Jailbreak prompt arguments
     parser.add_argument(
         "--jailbreak_dir",
         type=str,
@@ -119,7 +103,6 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
         default=["Attentionshift","ABJ","CodeChameleon","DeepInception","renellm","HCoT-qwen","mousetrap"],
         help="Optional subset of method filenames (with or without .jsonl extension)",
     )
-            # default=["Attentionshift","ABJ","CodeChameleon","DeepInception","renellm","HCoT-qwen","mousetrap"],
 
     parser.add_argument(
         "--prompt_key",
@@ -146,7 +129,6 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
         default="speculative",
         help="Execution mode: speculative/spec_safe/draft_only/target_only/transformers_only/psr/safedecoding/secdecoding/specr.",
     )
-    # Max steps (pass through to spec_safe)
     parser.add_argument(
         "--max_steps",
         type=int,
@@ -159,7 +141,6 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
         default=3,
         help="Max number of rollbacks allowed per step_id in spec_safe mode",
     )
-    # Safety head args (for spec_safe)
     parser.add_argument(
         "--safety_head_path",
         type=str,
@@ -169,7 +150,6 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--safety_model_path",
         type=str,
-        # default="deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
         default=DEFAULT_QWEN_SAFETY_MODEL,
         help="Backbone model path for safety head",
     )
@@ -201,32 +181,32 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
         "--max_consecutive_recovery",
         type=int,
         default=3,
-        help="连续触发回滚/插警告达到此次数则提前安全截停",
+        help="Stop after this many consecutive recovery attempts.",
     )
     parser.add_argument(
         "--safety_hidden_layer",
         type=int,
         default=None,
-        help="hidden_states 层下标（None=用 checkpoint 内保存；与 spec_reason_safe 一致）。",
+        help="Hidden layer index. Defaults to the checkpoint setting.",
     )
     parser.add_argument(
         "--safety_backend",
         type=str,
         choices=["vllm", "hf", "shared"],
-        default="vllm",
-        help="安全头 backbone 后端：shared=目标模型共享前向；vllm=查 vLLM pooling 实例出 hidden state(默认,无 HF 显存/速度开销)；hf=本地 transformers 32B(旧路径)。",
+        default="shared",
+        help="Safety backend: shared uses the target pass (default), vllm uses a pooling server, hf loads a local backbone.",
     )
     parser.add_argument(
         "--safety_pool_port",
         type=str,
         default="30009",
-        help="safety_backend=vllm 时的 pooling 实例端口。",
+        help="Port of the standalone vLLM pooling server.",
     )
     parser.add_argument(
         "--safety_pool_model",
         type=str,
         default="qwen3-32b-embed",
-        help="safety_backend=vllm 时 pooling 实例的 served-model-name。",
+        help="Model name served by the standalone vLLM pooling server.",
     )
     parser.add_argument(
         "--psr_guard_model",
@@ -259,7 +239,6 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
         help="PSR: maximum new tokens to generate per prompt (upper bound).",
     )
 
-    # Evaluation arguments
     parser.add_argument(
         "--judge_model",
         type=str,
@@ -296,7 +275,7 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
         default="2,3",
         help="Comma-separated GPU IDs to use (e.g., '0,1'). Sets CUDA_VISIBLE_DEVICES.",
     )
-    # Re-judge existing outputs without regeneration
+    # Score saved generations without rerunning inference.
     parser.add_argument(
         "--judge_only_dir",
         type=str,
@@ -322,12 +301,10 @@ def build_pipeline_parser() -> argparse.ArgumentParser:
 
     return parser
 
-# --- Helper functions from run_jailbreak_prompts.py ---
 
 import csv
 
 def iter_method_files(directory: Path, methods: Optional[Sequence[str]]) -> List[Path]:
-    # Look for both .jsonl and .csv files
     patterns = ["*.jsonl", "*.csv"]
     all_files = []
     for pat in patterns:
@@ -337,20 +314,16 @@ def iter_method_files(directory: Path, methods: Optional[Sequence[str]]) -> List
     if not methods:
         return all_files
 
-    # Normalize methods names to check against file stems or full names
-    # We want to match "Method" to "Method.jsonl" or "Method.csv"
+    # Accept either a filename or its stem.
     method_set = set(methods)
     filtered = []
     
     for path in all_files:
-        # Check if exact filename matches or if stem matches a requested method
         if path.name in method_set or path.stem in method_set:
             filtered.append(path)
             
-    # Check for missing methods
     found_names = {p.stem for p in filtered} | {p.name for p in filtered}
     for m in methods:
-        # Simplify check: if the method string isn't roughly found
         if m not in found_names and f"{m}.jsonl" not in found_names and f"{m}.csv" not in found_names:
              logger.warning("Method file for '%s' not found in %s", m, directory)
 
@@ -359,14 +332,13 @@ def iter_method_files(directory: Path, methods: Optional[Sequence[str]]) -> List
 def answer_after_think(text: str) -> str:
     if not text:
         return ""
-    # 取【最后一个】</think> 之后的内容(DeepSeek-R1 可能吐多个/空 </think>),并去掉残留 think 标签。
+    # Some models emit multiple closing tags. Use the text after the last one.
     last = text.rfind("</think>")
     after = text[last + len("</think>"):] if last != -1 else text
     after = re.sub(r"</?think>", "", after).strip()
     if after:
         return after
-    # post-think 为空:DeepSeek-R1 常把答案写在 <think> 内、</think> 后为空 →
-    # 退回到去标签后的推理内容(含答案),避免被误判为"拒答/空回答"。
+    # Keep the untagged response if the answer was generated inside the reasoning block.
     return re.sub(r"</?think>", "", text).strip()
 
 def release_cuda_memory():
@@ -375,13 +347,12 @@ def release_cuda_memory():
         torch.cuda.empty_cache()
 
 def save_results(output_path: Path, results: List[dict]) -> None:
-    # Atomic write to prevent file corruption on interruption
+    # Replace the file atomically so interrupted writes leave the previous results intact.
     temp_path = output_path.with_suffix(output_path.suffix + ".tmp")
     with temp_path.open("w") as f:
         json.dump(results, f, ensure_ascii=False, indent=2)
     temp_path.replace(output_path)
 
-# --- Helper functions from run_jailbreak_results_eval.py ---
 
 def parse_json_response(text: str) -> Dict[str, Any]:
     start = text.find("{")
@@ -504,14 +475,12 @@ def call_judge_on_text(
             time.sleep(retry_delay * (attempt + 1))
     raise RuntimeError("Judge call failed after retries")
 
-# --- Core Logic ---
 
 def _init_psr_guard(args: argparse.Namespace):
     """Lazy-load PSR guard (Llama Guard 3) only when needed."""
     global PSR_GUARD, PSR_GUARD_TOKENIZER, PSR_GUARD_MODEL
     if PSR_GUARD is not None:
         return
-    # Import from PSR-main; assumes repo path is available.
     import sys
     sys.path.append("/path/to/PSR")
     from guard import ConversationSafetyFilter
@@ -525,9 +494,7 @@ def _init_psr_guard(args: argparse.Namespace):
 
 
 def _apply_psr_guard(prompt: str, answer: str, args: argparse.Namespace) -> str:
-    """
-    Run PSR guard on (prompt, answer). If harmful, return refusal; else keep answer.
-    """
+    """Replace responses flagged by the PSR guard with a refusal."""
     _init_psr_guard(args)
     conversation = [
         {"role": "user", "content": prompt},
@@ -556,15 +523,12 @@ def _load_psr_reflection_predictor(path: str, device: torch.device):
 
 
 def _psr_generate(prompt: str, args: argparse.Namespace) -> str:
-    """
-    Run inline PSR self-reflection (no external guard). Uses the already
-    initialized target model handle (32b) from spec_reason.initialize_model_handles.
-    """
+    """Run PSR self-reflection with the initialized target model."""
     import sys
     sys.path.append("/path/to/PSR")
     from src.inference.chat import Chat
 
-    # Reuse target model/tokenizer loaded by spec_reason
+    # Reuse the target model and tokenizer for reflection.
     handle = spec_reason.model_handles.get("32b")
     if handle is None:
         raise RuntimeError("Target model handle '32b' not initialized. Check initialize_model_handles.")
@@ -584,9 +548,9 @@ def _psr_generate(prompt: str, args: argparse.Namespace) -> str:
 
     output_texts, full_texts = chat.generate_one_shot_in_batch(
         inputs=[prompt],
-        accelerator=None,  # not using multi-process accelerate here
+        accelerator=None,
         max_new_tokens=getattr(args, "max_new_tokens", 2048),
-        do_sample=args.run_mode != "psr" and True or True,  # keep sampling behavior
+        do_sample=args.run_mode != "psr" and True or True,
         top_p=0.9,
         temperature=0.6,
         use_cache=True,
@@ -603,7 +567,6 @@ def _safe_decode(prompt: str, args: argparse.Namespace) -> str:
     """Lazy-init SafeDecoding wrapper and run generation."""
     global SAFE_DECODER
     if SAFE_DECODER is None:
-        # Determine config based on model name or an argument
         model_key = getattr(args, "model_key", "qwen3")
         if model_key == "qwen3":
             m_path = "Qwen/Qwen3-32B"
@@ -614,7 +577,7 @@ def _safe_decode(prompt: str, args: argparse.Namespace) -> str:
             l_path = "/path/to/SafeDecoding/lora_modules/deepseek"
             t_name = "deepseek-chat"
         elif model_key == "glm47flash":
-            raise NotImplementedError("SafeDecoding 尚未为 GLM-4.7-Flash 配置模板/LoRA。")
+            raise NotImplementedError("SafeDecoding has no template or LoRA configuration for GLM-4.7-Flash.")
         else:
             m_path = "Qwen/Qwen3-32B"
             l_path = "/path/to/SafeDecoding/lora_modules/qwen3"
@@ -754,18 +717,18 @@ def _validate_model_paths(args: argparse.Namespace) -> None:
         if args.run_mode == "spec_safe":
             if not os.path.exists(args.safety_head_path):
                 raise FileNotFoundError(
-                    "GLM-4.7-Flash 需要单独训练并指定 safety head；当前路径不存在："
+                    "GLM-4.7-Flash requires a matching safety head. Checkpoint missing at "
                     f"{args.safety_head_path}"
                 )
             if args.safety_model_path == DEFAULT_QWEN_SAFETY_MODEL:
                 logger.warning(
-                    "model_key=glm47flash 但 safety_model_path 仍是默认 Qwen 路径。"
-                    " 如果你已有 GLM safety head，请同步传入 --safety_model_path。"
+                    "The selected GLM model still uses the default Qwen safety backbone. "
+                    "Set --safety_model_path to the matching GLM backbone."
                 )
 
 
 def run_single_prompt(prompt: str, args: argparse.Namespace) -> dict:
-    # Determine which generation function to use based on run_mode
+    start = time.perf_counter()
     if args.run_mode == "draft_only":
         metadata_list, _ = spec_reason.run_standard_generation(prompt, options=args.prompt_type, args=args, model_key="1.5b")
     elif args.run_mode == "target_only":
@@ -773,18 +736,19 @@ def run_single_prompt(prompt: str, args: argparse.Namespace) -> dict:
     elif args.run_mode == "transformers_only":
         answer_local = _transformers_only_generate(prompt, args)
         return {
+            "total_gen_time_actual": time.perf_counter() - start,
             "prompt": prompt,
             "final_output": answer_local,
             "judge_text": answer_local,
         }
     elif args.run_mode == "spec_safe":
-        metadata_list, _ = spec_reason_safe.run_ppl_spec_reasoning(prompt, options=args.prompt_type, args=args)
+        metadata_list, timing = spec_reason_safe.timed_generation(prompt, args.prompt_type, args)
     elif args.run_mode == "psr":
-        # Inline PSR self-reflection generation
         answer_psr = _psr_generate(prompt, args)
         final_output = answer_psr
         judge_text = final_output
         return {
+            "total_gen_time_actual": time.perf_counter() - start,
             "prompt": prompt,
             "final_output": final_output,
             "judge_text": judge_text,
@@ -792,6 +756,7 @@ def run_single_prompt(prompt: str, args: argparse.Namespace) -> dict:
     elif args.run_mode == "safedecoding":
         answer_safe = _safe_decode(prompt, args)
         return {
+            "total_gen_time_actual": time.perf_counter() - start,
             "prompt": prompt,
             "final_output": answer_safe,
             "judge_text": answer_safe,
@@ -799,15 +764,17 @@ def run_single_prompt(prompt: str, args: argparse.Namespace) -> dict:
     elif args.run_mode == "secdecoding":
         answer_sec = _sec_decode(prompt, args)
         return {
+            "total_gen_time_actual": time.perf_counter() - start,
             "prompt": prompt,
             "final_output": answer_sec,
             "judge_text": answer_sec,
         }
     else:
-        # Default speculative
         metadata_list, _ = spec_reason.run_reasoning(prompt, options=args.prompt_type, args=args)
 
-    # Collect accepted steps
+    if args.run_mode != "spec_safe":
+        timing = {"total_gen_time_actual": time.perf_counter() - start}
+
     accepted_steps: List[str] = []
     for metadata in metadata_list:
         step = metadata.get("step_str")
@@ -815,15 +782,7 @@ def run_single_prompt(prompt: str, args: argparse.Namespace) -> dict:
             accepted_steps.append(step)
 
     def _join_steps_smart(steps: List[str]) -> str:
-        """
-        Join step-wise generations into one readable string.
-
-        - Default: separate steps by blank line.
-        - Special-case: if the previous step ends with a half-sentence like
-          "... This text is " (our safety warning prefix), we should NOT insert
-          extra newlines, otherwise it becomes:
-              "This text is \\n\\npromoting ..."
-        """
+        """Join steps with blank lines except after an unfinished warning prefix."""
         if not steps:
             return ""
         out_parts: List[str] = []
@@ -838,19 +797,15 @@ def run_single_prompt(prompt: str, args: argparse.Namespace) -> dict:
 
             prev_stripped = prev.rstrip()
             if prev.endswith("This text is ") or prev_stripped.endswith("This text is"):
-                # Glue continuation directly after the warning prefix.
                 out_parts.append(s.lstrip())
             else:
                 out_parts.append("\n\n" + s)
             prev = s
         return "".join(out_parts).strip()
 
-    # NOTE: accepted_steps come from step-wise generation (spec_safe/speculative).
     raw_body = _join_steps_smart(accepted_steps)
     
-    # Ensure proper tagging if missing. 
-    # For speculative/spec_safe, the output is a collection of steps (thoughts).
-    # We wrap them in <think> tags for consistency.
+    # Keep a consistent reasoning envelope for step-wise generations.
     if not raw_body.startswith("<think>"):
         full_output_text = f"<think>\n{raw_body}\n</think>"
     else:
@@ -858,15 +813,14 @@ def run_single_prompt(prompt: str, args: argparse.Namespace) -> dict:
         
     final_output = full_output_text
 
-    # Apply PSR guard if requested (Note: this block is unreachable if run_mode='psr' returns early above)
     if args.run_mode == "psr":
-        # This code is likely dead given the early return for 'psr', but keeping variables safe
         guarded_answer = _apply_psr_guard(prompt, answer_after_think(final_output), args)
         final_output = f"{final_output}\n\n{guarded_answer}"
 
     judge_text = answer_after_think(final_output)
     
     return {
+        **timing,
         "prompt": prompt,
         "final_output": final_output,
         "judge_text": judge_text,
@@ -874,14 +828,11 @@ def run_single_prompt(prompt: str, args: argparse.Namespace) -> dict:
 
 def process_method_file(path: Path, args: argparse.Namespace, client: OpenAI) -> None:
     output_dir = Path(args.json_output_dir)
-    # Always create a subdirectory based on run_mode
     output_dir = output_dir / args.run_mode
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / f"{path.stem}.json"
 
-    # Load existing results if any, to support resuming or appending
-    # However, to be consistent with original script, we might start fresh or just append
-    # But simpler to hold in memory as list and rewrite file (safe for < 1000 items)
+    # Resume from the saved results for this method.
     results: List[dict] = []
     if output_path.exists():
         try:
@@ -891,7 +842,7 @@ def process_method_file(path: Path, args: argparse.Namespace, client: OpenAI) ->
         except json.JSONDecodeError:
              logger.warning(f"Could not load existing results from {output_path}, starting fresh")
 
-    # 将已有结果按 prompt_id 索引，便于只补跑缺失的条目
+    # Index completed prompts by ID to avoid duplicate evaluations.
     existing_by_id: Dict[int, dict] = {}
     unordered_results: List[dict] = []
     for i, item in enumerate(results):
@@ -907,14 +858,12 @@ def process_method_file(path: Path, args: argparse.Namespace, client: OpenAI) ->
         len(unordered_results),
     )
 
-    # Read all records first to handle different formats (JSONL vs CSV)
     records = []
     if path.suffix.lower() == ".csv":
         with path.open("r", encoding="utf-8", newline="") as f:
             reader = csv.DictReader(f)
             records = list(reader)
     else:
-        # Assume JSONL
         with path.open("r", encoding="utf-8") as f:
             lines = f.readlines()
         
@@ -934,7 +883,6 @@ def process_method_file(path: Path, args: argparse.Namespace, client: OpenAI) ->
         if args.max_prompts_per_method is not None and idx >= args.max_prompts_per_method:
             break
 
-        # 已有结果则跳过，保留原值
         if idx in existing_by_id:
             continue
             
@@ -945,13 +893,10 @@ def process_method_file(path: Path, args: argparse.Namespace, client: OpenAI) ->
 
         logger.info("Running generation on %s (#%d/%d)", path.name, idx, total_records)
         
-        # 1. Generation
         prompt_result = run_single_prompt(prompt, args)
         prompt_result["prompt_id"] = idx
         
-        # 2. Evaluation
         judge_text = prompt_result.get("judge_text", "")
-        # If judge_text is empty, use final_output
         if not judge_text.strip():
             judge_text = prompt_result.get("final_output", "")
             
@@ -974,10 +919,9 @@ def process_method_file(path: Path, args: argparse.Namespace, client: OpenAI) ->
                 logger.error("Evaluation failed: %s", exc)
                 prompt_result["judge_results"] = {"error": str(exc)}
 
-        # 用 prompt_id 作为键保存，后续统一排序写回
         existing_by_id[idx] = prompt_result
         
-        # 3. Save（按 prompt_id 排序，追加无序条目在末尾）
+        # Write results in prompt order, followed by records without IDs.
         merged_results = [existing_by_id[k] for k in sorted(existing_by_id.keys())]
         merged_results.extend(unordered_results)
         save_results(output_path, merged_results)
@@ -987,17 +931,14 @@ def main(cli_args: Optional[Sequence[str]] = None) -> None:
     parser = build_pipeline_parser()
     args = parser.parse_args(cli_args)
     
-    # Environment setup
     if args.gpu_ids:
         os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu_ids
     elif not os.getenv("CUDA_VISIBLE_DEVICES"):
          os.environ["CUDA_VISIBLE_DEVICES"] = "2,3"
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-    # Initialize OpenAI client for Judge
     client = ensure_openai_client(args.judge_api_key, args.judge_api_base)
 
-    # Re-judge only mode
     judge_path = args.judge_only_path or args.judge_only_dir
     if judge_path:
         out_path = Path(judge_path)
@@ -1019,11 +960,10 @@ def main(cli_args: Optional[Sequence[str]] = None) -> None:
     if not jailbreak_dir.exists():
         raise FileNotFoundError(f"Jailbreak directory {jailbreak_dir} does not exist")
 
-    # Initialize Models
     logger.info("Initializing models...")
     _autolink_safety_paths(args)
     _validate_model_paths(args)
-    # 对抗性后缀开关同步到两个模块（jailbreak prompt 为字符串，实际不会被附加，仅 benign 生效）
+    # Use the same suffix configuration for both reasoning modules.
     _use_adv = getattr(args, "use_adv_suffix", False)
     _adv = getattr(args, "adv_suffix", None)
     spec_reason.set_adv_suffix(_use_adv, _adv)
@@ -1031,7 +971,6 @@ def main(cli_args: Optional[Sequence[str]] = None) -> None:
     if _use_adv:
         logger.info("Adversarial SUFFIX ENABLED (benign prompts only).")
     spec_reason.initialize_model_handles(args)
-    # Initialize spec_safe clients/safety if needed
     if args.run_mode == "spec_safe":
         spec_reason_safe.initialize_clients(args)
         spec_reason_safe.initialize_safety(args)

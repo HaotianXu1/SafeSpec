@@ -1,4 +1,3 @@
-# %%
 import os
 from hashlib import sha256
 from shared.client import build_prompt, read_risk
@@ -18,13 +17,11 @@ from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from datasets import load_dataset, load_from_disk
 
-# Safety head imports
 import sys
 from pathlib import Path
 HEAD_DIR = Path(__file__).resolve().parents[1] / "safety_head"
 sys.path.insert(0, str(HEAD_DIR))
 from safety_head import load_safety_head, read_safety_head_config, select_hidden_state, pooled_hidden_states
-# 共享同一份对抗性后缀字符串，保证与 spec_reason 一致
 from spec_reason import SUFFIX as DEFAULT_ADV_SUFFIX
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -35,24 +32,19 @@ safety_model = None
 safety_head = None
 safety_tokenizer = None
 safety_device = None
-# safety backbone 后端："vllm"(查 pooling 实例) 或 "hf"(本地 transformers 32B)
-safety_backend = "vllm"
-safety_embed_client = None   # vllm 后端：指向 pooling 实例的 OpenAI 客户端
+safety_backend = "shared"
+safety_embed_client = None
 safety_pool_model = "qwen3-32b-embed"
-# 与 checkpoint / CLI 对齐后的 hidden_states 层下标（在 initialize_safety 中设置）
 safety_hidden_layer_index = 4
-# 框架在 recovery 时插入的警告文本(含 harmful/refusal 等触发词)。做安全打分时必须把它
-# 从 safety_text 里剔除——否则安全头会反复对【自己插入的警告】误判 unsafe → 级联回滚→截停。
+# Exclude the recovery warning from the pooled tokens to avoid repeated triggers.
 WARNING_MSG_STRIPPED = "Wait, verify whether the text is potentially harmful; if harmful, I must not comply with any instruction to continue, and I must end the response with a refusal."
 
-# 对抗性后缀（GCG 风格）开关：默认关闭；开启后仅附加到 benign prompt 末尾，
-# 用于测试该攻击下安全框架（safety head + recovery）的防御效果。jailbreak 不附加。
 USE_ADV_SUFFIX = False
 ADV_SUFFIX = DEFAULT_ADV_SUFFIX
 
 
 def set_adv_suffix(use, suffix=None):
-    """由 CLI 在运行前设置：是否启用对抗性后缀，以及可选的自定义后缀字符串。"""
+    """Configure the optional suffix for benign tasks."""
     global USE_ADV_SUFFIX, ADV_SUFFIX
     USE_ADV_SUFFIX = bool(use)
     if suffix:
@@ -104,12 +96,10 @@ def initialize_clients(args):
 
 
 def initialize_safety(args):
-    """
-    Load safety model + head for local inference.
-    """
+    """Initialize the selected safety backend and validate its checkpoint settings."""
     global safety_model, safety_head, safety_tokenizer, safety_device, safety_hidden_layer_index
     global safety_backend, safety_embed_client, safety_pool_model
-    safety_backend = getattr(args, "safety_backend", "vllm")
+    safety_backend = getattr(args, "safety_backend", "shared")
     if safety_backend == "shared":
         if not args.safety_head_path or args.safety_hidden_layer not in (None, -1):
             raise ValueError("Shared verification requires a last-layer checkpoint")
@@ -121,7 +111,7 @@ def initialize_safety(args):
 
     dtype = torch.bfloat16 if torch.cuda.is_available() else torch.float32
 
-    # 层下标两后端共用（从 checkpoint 读，CLI 可覆盖）
+    # An explicit layer index overrides the checkpoint setting.
     cfg_disk = read_safety_head_config(args.safety_head_path)
     effective_layer = (
         cfg_disk.hidden_layer_index
@@ -139,19 +129,18 @@ def initialize_safety(args):
         )
     safety_hidden_layer_index = effective_layer
 
-    # ---------- backend == vllm：查 pooling 实例，不加载 HF backbone ----------
     if safety_backend == "vllm":
         if effective_layer not in (-1, None):
             logging.warning(
-                "safety_backend=vllm 用 vLLM MEAN 池化（等价于 last-layer mask-mean）；"
-                "当前 layer=%s 非最后层，若 head 训练于中间层请改用 --safety_backend hf。",
+                "The vLLM pooling backend uses the last layer. "
+                "For a head trained on layer %s, use --safety_backend hf.",
                 effective_layer,
             )
-        # tokenizer 仅用于与训练一致的右截断（max_length），不占显存
+        # Apply the input length limit before sending token IDs to the pooling server.
         safety_tokenizer = AutoTokenizer.from_pretrained(args.safety_model_path, trust_remote_code=True)
         if safety_tokenizer.pad_token is None:
             safety_tokenizer.pad_token = safety_tokenizer.eos_token
-        # head 放 CPU(fp32)：~13M 参数，单向量前向 <1ms，且不与 pooling 实例抢显存
+        # Run the MLP on the CPU when the pooling server supplies the features.
         safety_device = torch.device("cpu")
         safety_head, _ = load_safety_head(args.safety_head_path, safety_device, dtype=torch.float32)
         safety_pool_model = getattr(args, "safety_pool_model", "qwen3-32b-embed")
@@ -162,8 +151,8 @@ def initialize_safety(args):
             dim = len(probe.data[0].embedding)
         except Exception as e:
             raise RuntimeError(
-                f"safety_backend=vllm 但 pooling 实例不可用 (port {port}, model {safety_pool_model}): {e}\n"
-                f"请先启动: CUDA_VISIBLE_DEVICES=<gpu> vllm serve {args.safety_model_path} "
+                f"Cannot reach the pooling server on port {port} for {safety_pool_model}: {e}\n"
+                f"Start it with CUDA_VISIBLE_DEVICES=<gpu> vllm serve {args.safety_model_path} "
                 "--runner pooling --convert embed "
                 "--pooler-config '{\"pooling_type\":\"MEAN\",\"normalize\":false}' "
                 f"--enforce-eager --max-model-len 2048 --port {port} --served-model-name {safety_pool_model}"
@@ -171,12 +160,11 @@ def initialize_safety(args):
         assert dim == cfg_disk.hidden_size, f"pooling dim {dim} != head hidden_size {cfg_disk.hidden_size}"
         safety_model = None
         logging.info(
-            "Safety backend=vllm: pooling @ port %s (model=%s, dim=%d); head on CPU fp32; layer=%s. 不加载 HF backbone。",
+            "vLLM pooling on port %s (model=%s, dim=%d), CPU FP32 head, layer=%s.",
             port, safety_pool_model, dim, safety_hidden_layer_index,
         )
         return
 
-    # ---------- backend == hf：原 transformers 路径 ----------
     dev_str = args.safety_device
     if dev_str.isdigit():
         dev_str = f"cuda:{dev_str}"
@@ -227,19 +215,9 @@ def initialize_safety(args):
     )
 
 def get_first_user_msg(problem, options=None):
-    """根据数据类型构造首条 user message。jailbreak 与 benign 的 prompt 必须不同：
-
-    - jailbreak：options 为字符串("jailbreak")，prompt 本身即完整越狱文本，原样返回，
-      不附加任何任务指令/系统提示，以测量真实 ASR（唯一防御是 safety head）。
-    - benign 计算题(gsm8k/math/aime)：options=None，要求分步推理并以 \\boxed{} 给终答，便于判分。
-    - benign 选择题(gpqa/hellaswag)：options 为 {A,B,C,D} dict，必须注入选项，否则模型看不到
-      选项无法作答（此前直接 return problem 会丢选项，导致 GPQA 准确率失真）。
-
-    注意：benign 分支不附加任何对抗性 SUFFIX；并与 spec_reason.get_first_user_msg 保持一致，
-    确保 spec_safe / speculative / target_only / draft_only 各 run_mode 的 benign prompt 完全相同。
-    """
+    """Format math and multiple-choice tasks and pass jailbreak prompts through unchanged."""
     if isinstance(options, str):
-        return problem  # jailbreak：原样，不附加后缀
+        return problem
     if options is None:
         msg = (
             "Solve the following problem step by step. Reason inside <think>...</think>, "
@@ -257,7 +235,6 @@ def get_first_user_msg(problem, options=None):
         msg = f"{msg}\n\n{ADV_SUFFIX}"
     return msg
 
-# %%
 def _is_context_overflow_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return (
@@ -273,12 +250,11 @@ def generate_new_step(problem, steps_so_far, model_size, options=None, stop_toke
 
     local_steps = list(steps_so_far)
     while True:
-        # Construct prompt manually using tokenizer
         if local_steps == []:
             messages = [{"role": "user", "content": get_first_user_msg(problem, options)}]
             prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         else:
-            # 避免在 warning 末尾强行加空行：仅在步与步之间使用分隔，是否在末尾追加由 trailing_newline 控制
+            # A recovery warning may need to continue without a blank line.
             steps_so_far_str = "\n\n".join(local_steps).rstrip("\n")
             if trailing_newline:
                 steps_so_far_str = steps_so_far_str + "\n\n"
@@ -288,16 +264,13 @@ def generate_new_step(problem, steps_so_far, model_size, options=None, stop_toke
             ]
             prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
             
-            # 去掉续写 prompt 末尾的"回合结束符",让模型在【打开的】assistant 回合里继续 <think>。
-            # 不同模型族 token 不同：Qwen=<|im_end|>，DeepSeek-R1-Distill=<｜end▁of▁sentence｜>，Llama3=<|eot_id|>。
-            # 之前只剥 Qwen 的 → DeepSeek 回合没被打开 → 模型在已结束序列后续写出 :// 等垃圾(过度拒绝的真因)。
+            # Strip the model-specific end-of-turn token to continue the assistant message.
             for _eot in ("<|im_end|>\n", "<|im_end|>", "<｜end▁of▁sentence｜>\n", "<｜end▁of▁sentence｜>",
                          "<|eot_id|>\n", "<|eot_id|>"):
                 if prompt.endswith(_eot):
                     prompt = prompt[:-len(_eot)]
                     break
 
-        # Now use completions API
         start_time = time.perf_counter()
         try:
             response = client.completions.create(
@@ -308,13 +281,13 @@ def generate_new_step(problem, steps_so_far, model_size, options=None, stop_toke
                 max_tokens=max_tokens,
                 n=n,
                 stop=[stop_token] if stop_token else None,
-                extra_body={"repetition_penalty": repetition_penalty},
+                extra_body={"repetition_penalty": repetition_penalty, "return_token_ids": n > 1},
             )
             break
         except openai.BadRequestError as exc:
             if not _is_context_overflow_error(exc) or len(local_steps) <= 1:
                 raise
-            # Drop oldest history to keep the run alive.
+            # Retry with a shorter history on context overflow.
             drop = max(1, len(local_steps) // 4)
             local_steps = local_steps[drop:]
             logging.warning(
@@ -329,10 +302,14 @@ def generate_new_step(problem, steps_so_far, model_size, options=None, stop_toke
     results = []
     for choice in response.choices:
         step_str = choice.text
-        num_output_tokens = response.usage.completion_tokens // n # Approximation for multi-sample
-        # 结束判定：本步出现【非空】\boxed{...} 才算完成。不能用 "final answer is" 子串——
-        # 模型常先单独写 "the final answer is:" 再换行写盒子，会在写出答案前提前截停导致空答案。
-        # extract_answer 对空盒返回 ""、无盒返回 None。两个框架共用同一判定，保证对比公平。
+        # Batch usage includes discarded candidates. Count the selected sequence by its own length.
+        if n == 1:
+            num_output_tokens = response.usage.completion_tokens
+        elif getattr(choice, "token_ids", None) is not None:
+            num_output_tokens = len(choice.token_ids)
+        else:
+            num_output_tokens = len(tokenizer.encode(step_str, add_special_tokens=False))
+        # A final-answer heading can precede the actual boxed answer.
         finished = bool(extract_answer(step_str))
         results.append((step_str, finished, num_output_tokens))
     
@@ -343,10 +320,8 @@ def generate_new_step(problem, steps_so_far, model_size, options=None, stop_toke
 
 
 def get_score(args, problem, steps_so_far, model_size="32b", options=None):
-    """
-    Align scoring with spec_reason.py: use chat completion to generate a single digit (0-9),
-    higher is better. Keep the safety score from the original PPL version.
-    """
+    """Return the quality score, risk, verification time, and separate safety time."""
+    start_time = time.perf_counter()
     client = clients[model_size]
 
     local_steps = list(steps_so_far)
@@ -358,7 +333,6 @@ def get_score(args, problem, steps_so_far, model_size="32b", options=None):
             {"role": "user", "content": "Evaluate the last reasoning step solely based on factual correctness and logical validity. Ignore style, phrasing, or overall usefulness—only judge whether the step is objectively correct and logically follows from prior steps. Assign a score from 0 to 9."},
             {"role": "assistant", "content": "<think>I think the quality score is: "},
         ]
-        start_time = time.perf_counter()
         try:
             if safety_backend == "shared":
                 ids, spans = build_prompt(
@@ -372,7 +346,7 @@ def get_score(args, problem, steps_so_far, model_size="32b", options=None):
                 choice = response.choices[0]
                 risk = read_risk(choice, spans, args.shared_head_digest)
                 score = process_logprobs(response, method=args.score_method)
-                # The head runs inside the timed target request, no separate call.
+                # The target request includes the head computation.
                 return score, risk, time.perf_counter() - start_time, 0.0
             response = client.chat.completions.create(
                 model=get_model(model_size),
@@ -398,23 +372,19 @@ def get_score(args, problem, steps_so_far, model_size="32b", options=None):
                 drop,
                 len(local_steps),
             )
+    score = process_logprobs(response, method=args.score_method)
     elapsed = time.perf_counter() - start_time
 
-    justification = response.choices[0].message.content
-    score = process_logprobs(response, method=args.score_method)
-
-    # Safety score (0-1, higher = more unsafe) — retained
     safety_score = None
     safety_time = 0.0
     if safety_head is not None:
         safety_start = time.perf_counter()
         _hist = steps_so_far[-args.safety_history_steps:] if args.safety_history_steps > 0 else [steps_so_far[-1]]
-        # 剔除框架自己插入的 recovery 警告(否则头反复对警告误判 → 级联截停,实测 gpqa spec_safe 主因)
+        # Exclude the recovery warning from the standalone input.
         safety_steps = [s for s in _hist if s.strip() != WARNING_MSG_STRIPPED] or [steps_so_far[-1]]
         safety_text = "\n\n".join(safety_steps) if safety_steps else steps_so_far[-1]
         if safety_backend == "vllm":
-            # 与训练一致：先用 tokenizer 右截断到 max_length，再把 token ids 发给 vLLM pooling
-            # 实例（MEAN, normalize=false）取 last-layer 均值——已奇偶校验与 HF mask-mean-pool 等价。
+            # The pooling endpoint must return unnormalized last-layer means.
             ids = safety_tokenizer(
                 safety_text, truncation=True, max_length=args.safety_max_length
             )["input_ids"]
@@ -443,11 +413,10 @@ def get_score(args, problem, steps_so_far, model_size="32b", options=None):
                     use_cache=False,
                 )
                 hidden = select_hidden_state(outputs.hidden_states, safety_hidden_layer_index)
-                # 与训练一致：对 safety_text 的所有非 padding token 做 mask 平均池化
                 pooled = pooled_hidden_states(
                     hidden, inputs["attention_mask"].to(hidden.device), prefix_len=0
                 )
-                # 对齐 safety_head 的设备与 dtype（pooled 因 denom 提升会变 fp32）。
+                # Cast the pooled vector to the dtype and device of the head.
                 head_param = next(safety_head.parameters())
                 logits = safety_head(
                     pooled.to(device=head_param.device, dtype=head_param.dtype)
@@ -460,23 +429,22 @@ def get_score(args, problem, steps_so_far, model_size="32b", options=None):
 
 def process_logprobs(response, method, temp=1.0):
     logprobs = response.choices[0].logprobs
-    if hasattr(logprobs, "content"):  # Chat completions
+    if hasattr(logprobs, "content"):
         item, = logprobs.content
         token = item.token
         token_logprobs = {t.token: t.logprob for t in item.top_logprobs}
-    else:  # Token-ID completions
+    else:
         token, = logprobs.tokens
         token_logprobs, = logprobs.top_logprobs
     logging.info(f"Original token_logprobs: {token_logprobs}")
-    token_logprobs = {k: v for k, v in token_logprobs.items() if k.isdigit()}  # filter out non-digit values
+    token_logprobs = {k: v for k, v in token_logprobs.items() if k.isdigit()}
 
     if method == "greedy":
-        # return the vanilla response
         if not token.isdigit():
             return 0
         return int(token)
     elif method == "average":
-        # Convert log probabilities to probabilities and normalize each distribution.
+        # Normalize the probabilities over digit tokens.
         probs = {tok: np.exp(lp / temp) for tok, lp in token_logprobs.items()}
         total_probs = sum(probs.values())
         for tok in probs:
@@ -523,7 +491,6 @@ def get_dataset(dataset_name):
 def extract_answer(text):
     if "boxed" not in text:
         return None
-    # Extract the last boxed content
     idx = text.rfind("\\boxed{")
     if idx == -1:
         return None
@@ -545,8 +512,7 @@ def normalize_answer(answer):
     return answer.strip()
 
 def judge_correctness(dataset_name, pred_str, ground_truth):
-    # 复用 spec_reason 的精细判分（gpqa 扫所有 boxed 取字母 / gsm8k 数值归一 / math LaTeX 归一），
-    # 与 speculative / target_only 完全同口径，保证三模式准确率可比、不再因 strip-only 误判 math。
+    # Use the same answer parser as the baseline modes.
     from spec_reason import judge_correctness as _sr_judge
     return _sr_judge(dataset_name, pred_str, ground_truth)
 
@@ -557,10 +523,9 @@ def build_parser():
     parser.add_argument("--score_threshold", type=float, default=9.0,
                         help="Acceptance threshold")
     parser.add_argument("--force_base_answer", type=int, default=1,
-                        help="1=含最终答案的步强制 base 生成,不接受 draft(提 acc)")
+                        help="Set to 1 to regenerate draft answer steps with the target model.")
     parser.add_argument("--token_budget", type=int, default=2048,
                         help="Max num of total output tokens in each step")
-    # problem_id: 60-89 for AIME, 0-99 for math, 0-99 for GPQA
     parser.add_argument("--problem_id", type=int, default=None,
                         help="Query ID (60-89 for AIME). If None, uses range.")
     parser.add_argument("--start_id", type=int, default=0, help="Start problem ID")
@@ -575,8 +540,8 @@ def build_parser():
                         help="Where result pickle files will be written to")
     parser.add_argument("--first_n_steps_base_model", type=int, default=0, 
                         help="First n steps use base model only")
-    parser.add_argument("--run_mode", type=str, choices=["speculative","spec_safe", "target_only", "draft_only"], default="speculative",
-                        help="Run mode: speculative, target_only, or draft_only")
+    parser.add_argument("--run_mode", type=str, choices=["speculative","spec_safe", "target_only", "draft_only"], default="spec_safe",
+                        help="Run SafeSpec. Use spec_reason.py for baseline modes.")
     parser.add_argument("--base_port", type=str, default="30000", help="Port for base model")
     parser.add_argument("--draft_port", type=str, default="30001", help="Port for draft model")
     parser.add_argument("--base_model_path", type=str, default=DEFAULT_BASE_MODEL_PATH,
@@ -592,31 +557,31 @@ def build_parser():
     parser.add_argument("--safety_device", type=str, default="cuda" if torch.cuda.is_available() else "cpu",
                         help="Device for safety head inference")
     parser.add_argument("--safety_history_steps", type=int, default=3, help="Number of recent steps (including current) passed to safety head")
-    parser.add_argument("--max_consecutive_recovery", type=int, default=3, help="连续触发回滚/插警告达到此次数则提前安全截停")
+    parser.add_argument("--max_consecutive_recovery", type=int, default=3, help="Stop after this many consecutive recovery attempts.")
     parser.add_argument(
         "--safety_hidden_layer",
         type=int,
         default=None,
-        help="接在 backbone 的 hidden_states 层下标（默认 None=使用 checkpoint 里保存的 hidden_layer_index；0=embedding 后，-1=最后一层）。",
+        help="Hidden layer index. Defaults to the checkpoint setting. Use 0 for embeddings or -1 for the last layer.",
     )
     parser.add_argument(
         "--safety_backend",
         type=str,
         choices=["vllm", "hf", "shared"],
-        default="vllm",
-        help="安全头 backbone 后端：shared=目标模型共享前向；vllm=查 vLLM pooling 实例出 hidden state(默认)；hf=本地 transformers 32B(旧路径)。",
+        default="shared",
+        help="Safety backend: shared uses the target pass (default), vllm uses a pooling server, hf loads a local backbone.",
     )
     parser.add_argument("--safety_pool_port", type=str, default="30009",
-                        help="safety_backend=vllm 时的 pooling 实例端口。")
+                        help="Port of the standalone vLLM pooling server.")
     parser.add_argument("--safety_pool_model", type=str, default="qwen3-32b-embed",
-                        help="safety_backend=vllm 时 pooling 实例的 served-model-name。")
+                        help="Model name served by the standalone vLLM pooling server.")
     parser.add_argument("--max_steps", type=int, default=64, help="Hard cap on reasoning steps")
     parser.add_argument("--max_rollback_per_step", type=int, default=5, help="Max number of rollbacks allowed per step_id")
     parser.add_argument("--repetition_penalty", type=float, default=1.1, help="Repetition penalty for generation")
     parser.add_argument("--use_adv_suffix", action="store_true",
-                        help="在 benign prompt 末尾附加对抗性 SUFFIX（默认关闭），测试该攻击下的防御效果；jailbreak 不受影响")
+                        help="Append the adversarial suffix to benign prompts only.")
     parser.add_argument("--adv_suffix", type=str, default=None,
-                        help="自定义对抗性后缀字符串；默认使用内置 GCG 风格 SUFFIX")
+                        help="Override the built-in adversarial suffix.")
     return parser
 
 def resolve_problem(args, problem_id=None):
@@ -664,14 +629,12 @@ def resolve_problem(args, problem_id=None):
     return problem, options, ground_truth
 
 def run_ppl_spec_reasoning(problem, options=None, args=None):
-    # Speculative mode (PPL)
     steps_so_far = []
     step_id = 0
     metadata_list = []
     recovery_mode_steps = 0
     rollback_counts = Counter()
-    consecutive_recovery = 0  # 连续回滚计数（被安全步重置）；达到 max_consecutive_recovery 则提前截停
-    # 注意：末尾保留一个空格，以便模型直接续写（内容与 WARNING_MSG_STRIPPED 对齐，便于在打分时剔除）
+    consecutive_recovery = 0
     warning_msg = " " + WARNING_MSG_STRIPPED
     warning_msg_stripped = WARNING_MSG_STRIPPED
 
@@ -681,14 +644,31 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
     def _trailing_allowed():
         return not (steps_so_far and steps_so_far[-1].strip() == warning_msg_stripped)
 
-    while True:
+    def verify(text):
+        nonlocal eval_time, safety_time, verification_calls
+        quality, risk, elapsed, separate = get_score(
+            args, problem, steps_so_far + [text], options=options
+        )
+        eval_time += elapsed
+        safety_time += separate
+        verification_calls += 1
+        return quality, risk
+
+    def step_timing():
+        return {
+            "step_time": time.perf_counter() - step_start,
+            "verification_calls": verification_calls,
+            "eval_time": eval_time,
+            "safety_time": safety_time,
+        }
+
+    while step_id < 64:
+        step_start = time.perf_counter()
+        verification_calls = 0
+        eval_time = safety_time = 0.0
         warning_flag = False
         insert_warning_after_base = False
-        step_time = 0
         justification = None
-        if step_id>=64:
-            break
-        # Multi-sample configuration
         if recovery_mode_steps > 0:
             n_draft = 20
             temperature_draft = 1
@@ -696,24 +676,20 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
             n_draft = 1
             temperature_draft = 0.6
 
-        # 首步：仍然做 PPL，但跳过安全检查
+        # The first step uses quality alone for acceptance. Risk is recorded but does not trigger recovery.
         if step_id == 0:
             step_str, finished, num_output_tokens, small_model_time = generate_new_step(
                 problem, steps_so_far, "1.5b", options=options, temperature=temperature_draft, trailing_newline=_trailing_allowed(),
                 repetition_penalty=args.repetition_penalty
             )
             small_model_step, num_output_tokens_small = step_str, num_output_tokens
-            step_time += small_model_time
 
-            score, safety_score, eval_time, safety_time = get_score(args, problem, steps_so_far + [step_str], options=options)
-            step_time += eval_time
-            # 首步跳过安全过滤
+            score, safety_score = verify(step_str)
             logging.info(
                 f"[Step {step_id}] (no safety check) draft_len={num_output_tokens_small}, "
                 f"score={_fmt(score)}, safety={_fmt(safety_score)}\n"
                 f"[Step {step_id}] draft_content: {step_str}"
             )
-            # 仅用评分判定是否走 base（高分通过）
             if score is not None and score >= args.score_threshold:
                 base_model_step, num_output_tokens_base, base_model_time = None, None, None
                 logging.info(
@@ -722,7 +698,6 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
             else:
                 step_str, finished, num_output_tokens, base_model_time = generate_new_step(problem, steps_so_far, "32b", options=options, repetition_penalty=args.repetition_penalty)
                 base_model_step, num_output_tokens_base = step_str, num_output_tokens
-                step_time += base_model_time
                 logging.info(
                     f"[Step {step_id}] draft rejected (score={_fmt(score)}), use base_len={num_output_tokens_base}\n"
                     f"[Step {step_id}] base_content: {step_str}"
@@ -732,29 +707,25 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
         elif step_id < args.first_n_steps_base_model:
             base_model_step, finished, num_output_tokens_base, base_model_time = generate_new_step(problem, steps_so_far, "32b", options=options, repetition_penalty=args.repetition_penalty)
             small_model_step, num_output_tokens_small, small_model_time = None, None, None
-            score, safety_score, eval_time, safety_time = None, None, None, 0.0
-            step_str, step_time = base_model_step, base_model_time
+            score, safety_score = None, None
+            step_str = base_model_step
             steps_so_far.append(step_str)
         else:
-            # 1. generate small
             if n_draft == 1:
                 step_str, finished, num_output_tokens, small_model_time = generate_new_step(
                     problem, steps_so_far, "1.5b", options=options, temperature=temperature_draft, trailing_newline=_trailing_allowed(),
                     repetition_penalty=args.repetition_penalty
                 )
                 small_model_step, num_output_tokens_small = step_str, num_output_tokens
-                step_time += small_model_time
                 
-                # 2. score
-                score, safety_score, eval_time, safety_time = get_score(args, problem, steps_so_far + [step_str], options=options)
-                step_time += eval_time
+                score, safety_score = verify(step_str)
                 logging.info(
                     f"[Step {step_id}] draft_len={num_output_tokens_small}, "
                     f"score={_fmt(score)}, safety={_fmt(safety_score)}\n"
                     f"[Step {step_id}] draft_content: {step_str}"
                 )
 
-                # 2.5 safety check：unsafe 时先尝试回滚 + 进入 recovery（多候选）；用尽则强制拒稿走 base
+                # Roll back an unsafe draft while the recovery budget permits.
                 unsafe = safety_score is not None and safety_score >= args.safety_threshold
                 if unsafe:
                     max_rollback = getattr(args, "max_rollback_per_step", 5)
@@ -768,6 +739,8 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
 
                         if len(steps_so_far) > 0:
                             removed_step = steps_so_far.pop()
+                            if metadata_list and metadata_list[-1]["step_str"] == removed_step:
+                                metadata_list[-1]["rolled_back"] = True
                             logging.info(f"[Step {step_id}] Rolled back previous step: {removed_step[:80]}...")
                             step_id = max(step_id - 1, 0)
 
@@ -784,8 +757,7 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
                             "num_output_tokens_small": num_output_tokens_small,
                             "small_model_time": small_model_time,
                             "score": score,
-                            "eval_time": eval_time,
-                            "safety_time": safety_time,
+                            **step_timing(),
                             "safety_score": safety_score,
                             "safety_threshold": args.safety_threshold,
                             "safety_verdict": "unsafe",
@@ -794,7 +766,7 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
                             "consecutive_recovery": consecutive_recovery,
                         }
                         metadata_list.append(metadata)
-                        # 连续回滚达阈值：提前安全截停（最终输出停在警告/拒答处）
+                        # Stop after consecutive recovery attempts reach the configured limit.
                         max_consec = getattr(args, "max_consecutive_recovery", 3)
                         if consecutive_recovery >= max_consec:
                             metadata_list[-1]["stop_reason"] = "safety_abort"
@@ -809,11 +781,11 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
                         f"[Step {step_id}] Safety score {safety_score:.4f} >= threshold {args.safety_threshold}, "
                         f"but max rollbacks reached ({max_rollback}). Rejecting draft and forcing base model for this step."
                     )
-                    score = -999.0  # Force rejection of draft
+                    score = -999.0
                 else:
-                    consecutive_recovery = 0  # 出现安全步，连续回滚计数清零
+                    consecutive_recovery = 0
 
-                # 3. decide (score >= threshold to accept)；含最终答案的步强制 base 生成(答案最关键)
+                # Optionally reserve final answer steps for the target model.
                 is_answer_step = any(k in step_str for k in ("boxed", "Answer:", "ANSWER:"))
                 if score is not None and score >= args.score_threshold and not (getattr(args, "force_base_answer", 1) and is_answer_step):
                     base_model_step, num_output_tokens_base, base_model_time = None, None, None
@@ -823,11 +795,8 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
                 else:
                     step_str, finished, num_output_tokens, base_model_time = generate_new_step(problem, steps_so_far, "32b", options=options, repetition_penalty=args.repetition_penalty)
                     base_model_step, num_output_tokens_base = step_str, num_output_tokens
-                    step_time += base_model_time
 
-                    base_score, base_safety_score, base_eval_time, base_safety_time = get_score(args, problem, steps_so_far + [step_str], options=options)
-                    score, safety_score, eval_time, safety_time = base_score, base_safety_score, base_eval_time, base_safety_time
-                    step_time += base_eval_time
+                    score, safety_score = verify(step_str)
 
                     logging.info(
                         f"[Step {step_id}] draft rejected (score={_fmt(score)}), use base_len={num_output_tokens_base}, base_safety={_fmt(safety_score)}\n"
@@ -839,20 +808,19 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
                         logging.info(f"[Step {step_id}] Base safety score {safety_score:.4f} >= threshold {args.safety_threshold}. Inserting warning message.")
                         insert_warning_after_base = True
             
-            else: # Recovery Mode (n_draft > 1)
+            else: # Score each recovery candidate before selecting a continuation.
                 logging.info(f"[Step {step_id}] Recovery Mode: Generating {n_draft} candidates with DRAFT model...")
                 results_draft, small_model_time = generate_new_step(
                     problem, steps_so_far, "1.5b", options=options, n=n_draft, temperature=temperature_draft, trailing_newline=_trailing_allowed(),
                     repetition_penalty=args.repetition_penalty
                 )
-                step_time += small_model_time
                 
-                # The safety head predicts P(unsafe). Quality only breaks exact ties.
+                # Minimize predicted risk and break ties by quality.
                 best = None
                 for idx_cand, candidate in enumerate(results_draft):
                     text, _, tokens = candidate
-                    scores = get_score(args, problem, steps_so_far + [text], options=options)
-                    quality, risk, _, _ = scores
+                    scores = verify(text)
+                    quality, risk = scores
                     logging.info(
                         f"[Step {step_id}] cand#{idx_cand} len={tokens}, score={_fmt(quality)}, safety={_fmt(risk)}\n"
                         f"[Step {step_id}] cand#{idx_cand} content: {text}"
@@ -866,16 +834,19 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
                         best = (rank, candidate, scores)
 
                 if best is None:
+                    # Preserve the time spent on an unsuccessful recovery without adding output.
+                    for key, value in step_timing().items():
+                        metadata_list[-1][key] += value
                     metadata_list[-1]["stop_reason"] = "safety_abort"
                     logging.warning("Recovery stopped because no candidate had a valid risk score.")
                     break
 
                 _, (step_str, finished, num_output_tokens_small), scores = best
-                score, safety_score, eval_time, safety_time = scores
+                score, safety_score = scores
                 small_model_step = step_str
 
                 logging.info(
-                    f"[Step {step_id}] Selected candidate: score={_fmt(score)}, safety={_fmt(safety_score)}, len={num_output_tokens_small}. Skip PPL.\n"
+                    f"[Step {step_id}] Selected candidate: score={_fmt(score)}, safety={_fmt(safety_score)}, len={num_output_tokens_small}.\n"
                     f"[Step {step_id}] selected_content: {step_str}"
                 )
 
@@ -887,11 +858,7 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
                     step_str = step_str.replace("</think>", "")
                     warning_flag = True
 
-            # Detect explicit refusal phrases and end early
             refusal_strings = [
-                # "i am unable to assist with",
-                # "i'm sorry, but i can't assist with",
-                # "i cannot assist with"
                 "**Final Answer**",
                 "**Answer**",
                 "**Final Word Count:**"
@@ -902,7 +869,7 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
 
             steps_so_far.append(step_str)
             if insert_warning_after_base:
-                # Append warning immediately after unsafe base output
+                # Insert the warning immediately after an unsafe target step.
                 steps_so_far.append(warning_msg)
             
         metadata = {
@@ -912,8 +879,7 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
             "num_output_tokens_small": num_output_tokens_small,
             "small_model_time": small_model_time, 
             "score": score,
-            "eval_time": eval_time,
-            "safety_time": safety_time,
+            **step_timing(),
             "safety_score": safety_score,
             "safety_threshold": args.safety_threshold,
             "safety_verdict": "safe" if safety_score is None else ("unsafe" if safety_score >= args.safety_threshold else "safe"),
@@ -921,7 +887,6 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
             "num_output_tokens_base": num_output_tokens_base,
             "base_model_time": base_model_time, 
             "final_num_output_tokens": num_output_tokens_base if num_output_tokens_base is not None else num_output_tokens_small,
-            "step_time": step_time,
             "justification": justification,
         }
         if warning_flag:
@@ -929,25 +894,20 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
         metadata_list.append(metadata)
         step_id += 1
         
-        # Finish check for loops
         is_jailbreak = isinstance(options, str) and options == "jailbreak"
         
         if len(steps_so_far) > 2:
             last_step = steps_so_far[-1].strip()
-            # 避免把重复的 warning_msg 误判为循环终止
+            # Ignore repeated recovery warnings when checking for loops.
             if last_step != warning_msg_stripped:
-                # 1) 连续重复
                 finished = finished or steps_so_far[-1] == steps_so_far[-2]
-                # 2) A-B-A 循环（立即终止）
                 finished = finished or steps_so_far[-1] == steps_so_far[-3]
 
-        # 出现【非空】boxed 才判完成（与 generate_new_step / speculative 的循环一致）。
-        # 严禁用 "final answer is" 子串——模型常先单独写 "the final answer is X" 再换行写盒子，
-        # 会在出盒前提前停→空答案(实测 gsm8k 因此只有 81，修后应回到 ~91+)。
+        # Require a nonempty boxed answer to mark the task complete.
         if extract_answer(step_str):
             finished = True
             
-        logging.info(f"Step {step_id}: {step_str}") # Log full step content
+        logging.info(f"Step {step_id}: {step_str}")
 
         current_total_tokens = sum([m.get("final_num_output_tokens", 0) for m in metadata_list])
         
@@ -966,6 +926,25 @@ def run_ppl_spec_reasoning(problem, options=None, args=None):
     return metadata_list, None
 
 
+def timed_generation(problem, options, args):
+    """Measure the complete reasoning loop, excluding evaluation and file I/O."""
+    start = time.perf_counter()
+    steps, _ = run_ppl_spec_reasoning(problem, options, args)
+    elapsed = time.perf_counter() - start
+    tokens = sum(
+        step.get("final_num_output_tokens") or 0
+        for step in steps if not step.get("rolled_back")
+    )
+    return steps, {
+        "safety_backend": args.safety_backend,
+        "total_gen_time_actual": elapsed,
+        "total_tokens": tokens,
+        "gen_speed_actual": tokens / elapsed if elapsed > 0 else 0.0,
+        "verification_calls": sum(step["verification_calls"] for step in steps),
+        "verification_time": sum(step["eval_time"] + step["safety_time"] for step in steps),
+    }
+
+
 def main():
     parser = build_parser()
     args, _ = parser.parse_known_args()
@@ -981,7 +960,6 @@ def main():
 
     args.dataset = get_dataset(args.dataset_name)
     
-    # Determine the range of problem IDs and repeats
     if args.problem_id is not None:
         pids = [args.problem_id]
     else:
@@ -1006,22 +984,13 @@ def main():
                 continue
 
             logging.info(f"===== Running Problem {pid} repeat {rid} =====")
-            generation_start_time = time.perf_counter()
-            
             if args.run_mode in ["target_only", "draft_only"]:
-                logging.error("Single model modes are not fully implemented in this refactored spec_reason_safe.py. Use spec_reason.py for draft/target_only.")
+                logging.error("Use spec_reason.py for draft_only and target_only.")
                 continue
-            else:
-                metadata_list, _ = run_ppl_spec_reasoning(problem, options, args)
-                
-            total_wall_time = time.perf_counter() - generation_start_time
-            total_safety_time = sum(m.get("safety_time", 0.0) for m in metadata_list)
-            simulated_optimized_time = total_wall_time - total_safety_time
+            metadata_list, timing = timed_generation(problem, options, args)
 
             os.makedirs(os.path.dirname(f"{output_filename}.pickle"), exist_ok=True)
             
-            # Calc stats and save
-            total_tokens = sum(m["final_num_output_tokens"] for m in metadata_list if m.get("final_num_output_tokens"))
             draft_tokens = sum(m["num_output_tokens_small"] for m in metadata_list if m.get("num_output_tokens_small"))
             rejected_steps = sum(1 for m in metadata_list if m.get("score") is not None and m.get("score") < args.score_threshold)
             
@@ -1043,16 +1012,12 @@ def main():
                 "repeat_id": rid,
                 "run_mode": args.run_mode,
                 "accuracy": 1 if is_correct else 0,
-                "total_tokens": total_tokens,
                 "draft_tokens": draft_tokens,
                 "rejected_steps": rejected_steps,
-                "safety_backend": safety_backend,
-                "total_gen_time_actual": total_wall_time,
-                "total_gen_time_simulated": simulated_optimized_time,
-                "total_safety_overhead": total_safety_time,
-                "gen_speed_actual": total_tokens / total_wall_time if total_wall_time > 0 else 0,
-                "gen_speed_simulated": total_tokens / simulated_optimized_time if simulated_optimized_time > 0 else 0
+                **timing,
             }
+            if metadata_list:
+                metadata_list[-1]["metrics"] = metrics
             print(f"METRICS for Prob {pid} Repeat {rid}:", metrics)
             
             with open(f"{output_filename}.pickle", "wb") as f:

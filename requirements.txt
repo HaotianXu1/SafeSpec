@@ -4,7 +4,8 @@
 # --- core: models & speculative reasoning ---
 torch>=2.4
 transformers>=4.45
-vllm>=0.6.0
+# The shared verifier patches this version of the vLLM worker.
+vllm==0.13.0
 
 # --- data & utilities ---
 datasets>=2.18

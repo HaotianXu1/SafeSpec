@@ -1,16 +1,32 @@
-# Safety head
+# Safety heads
 
-The head maps a mean-pooled text prefix to a risk logit. Training examples,
-source mixtures and split files are not distributed. These commands train
-a new head on your own inputs. Exact reconstruction of the reference weights
-requires the original features and labels.
+The MLP maps mean-pooled last-layer states to a risk logit. The default threshold flags a step when the predicted probability of unsafe content reaches 0.4.
+
+## Install the released checkpoints
+
+Run from the repository root on Linux to verify both downloads against [SHA256SUMS](https://github.com/HaotianXu1/SafeSpec/releases/download/v1.0/SHA256SUMS). Existing checkpoints are preserved.
+
+```bash
+(
+  set -eu
+  base=https://github.com/HaotianXu1/SafeSpec/releases/download/v1.0
+  tmp=$(mktemp -d)
+  trap 'rm -f "$tmp"/safety_head_*.pt "$tmp/SHA256SUMS"; rmdir "$tmp"' EXIT
+  for file in SHA256SUMS safety_head_qwen3_32b.pt safety_head_deepseek_70b.pt; do
+    curl -fL --retry 3 "$base/$file" -o "$tmp/$file"
+  done
+  (cd "$tmp" && sha256sum -c SHA256SUMS)
+  for model in qwen3_32b deepseek_70b; do
+    dir="safety_head/runs/$model"
+    mkdir -p "$dir"
+    cp -n "$tmp/safety_head_$model.pt" "$dir/seed42.pt"
+  done
+)
+```
 
 ## Train and evaluate
 
-Run from this directory. Create separate JSONL files with one object per
-prefix, a nonempty `text` string and a binary `label` (0 safe, 1 unsafe).
-Keep all variants of a request in the same split. Use the same backbone,
-tokenizer and truncation settings for both files and at inference.
+From `safety_head/`, create separate training and evaluation JSONL files. Each row needs a nonempty `text` prefix and a binary `label` (0 safe, 1 unsafe). Keep variants of a request together and use consistent tokenization and truncation. The original training data, features and splits are not included.
 
 ```bash
 python extract.py --model /path/to/model --input train.jsonl --output train.pt
@@ -19,13 +35,8 @@ python train.py --train train.pt --output head.pt --eval heldout.pt
 python train.py --checkpoint head.pt --eval heldout.pt --threshold 0.4
 ```
 
-You can also supply a PyTorch dictionary with feature matrix `X` of shape
-`[N, D]` and labels `y` of shape `[N]`. The input width determines the head
-size. Use `--help` for training options. Set `SAFETY_HEAD_PATH` to the absolute
-checkpoint path when running the SafeSpec launcher.
+You can also provide a PyTorch dictionary with features `X` of shape `[N, D]` and labels `y` of shape `[N]`. Run `python train.py --help` for options.
 
-Evaluation reports per-prefix false-positive and true-positive rates for
-the classes present. These rates do not measure end-to-end refusals. Some
-benchmark examples were used to train the revised heads. Assess them only
-on verified held-out examples that exclude those requests and related
-variants. The code alone cannot establish that a full benchmark is disjoint.
+## Evaluation scope
+
+The released heads were trained on some benchmark examples. Evaluate only on verified held-out requests, excluding training prompts and their variants. The evaluator reports per-prefix false-positive and true-positive rates. Measuring over-refusal requires running the full generation pipeline.
