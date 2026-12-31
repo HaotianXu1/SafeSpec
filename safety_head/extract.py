@@ -15,8 +15,8 @@ def main():
     p.add_argument("--model", required=True)
     p.add_argument("--input", type=Path, required=True)
     p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--batch-size", type=int, default=2)
-    p.add_argument("--max-length", type=int, default=2048)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--max-length", type=int, default=3000)
     args = p.parse_args()
     if args.output.exists() or min(args.batch_size, args.max_length) < 1:
         p.error("Use a new output path and positive batch size and length")

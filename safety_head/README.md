@@ -35,6 +35,8 @@ python train.py --train train.pt --output head.pt --eval heldout.pt
 python train.py --checkpoint head.pt --eval heldout.pt --threshold 0.4
 ```
 
+Training reserves 10% of the training prefixes for validation. Use `--val-ratio 0` if you already have a separate validation split. Keep `--eval` for independent evaluation.
+
 You can also provide a PyTorch dictionary with features `X` of shape `[N, D]` and labels `y` of shape `[N]`. Run `python train.py --help` for options.
 
 ## Evaluation scope
